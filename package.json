@@ -80,6 +80,9 @@
           },
           "attachment": {
             "description": "description for gmpkg.attachment"
+          },
+          "gridbuddy": {
+            "description": "Migrate GridBuddy grids to GM - User Grids"
           }
         }
       }

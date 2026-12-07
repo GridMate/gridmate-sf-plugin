@@ -21,6 +21,75 @@ import { Record } from 'jsforce';
 Messages.importMessagesDirectory(__dirname);
 const messages = Messages.loadMessages('gmpkg', 'gmpkg.usergrid.export');
 
+const USER_GRID_FIELDS = [
+  'Id',
+  'Name',
+  'gmpkg__Developer_Name__c',
+  'gmpkg__Object_Name__c',
+  'gmpkg__Comment__c',
+  'gmpkg__Columns__c',
+  'gmpkg__Formulas__c',
+  'gmpkg__Cell_Coloring__c',
+  'gmpkg__Column_Style__c',
+  'gmpkg__GroupBy__c',
+  'gmpkg__Aggregate__c',
+  'gmpkg__Actions__c',
+  'gmpkg__Compact_Density__c',
+  'gmpkg__FilterType__c',
+  'gmpkg__Filter__c',
+  'gmpkg__QuickFilters__c',
+  'gmpkg__Admin_Filter__c',
+  'gmpkg__Search_Fields__c',
+  'gmpkg__Sort__c',
+  'gmpkg__Record_Related_Layout__c',
+  'gmpkg__Record_Related__c',
+  'gmpkg__Custom_Icon__c',
+  'gmpkg__Frozen_Columns__c',
+  'gmpkg__Show_Column_Border__c',
+  'gmpkg__Show_Record_Details__c',
+  'gmpkg__Split_View__c',
+  'gmpkg__PageSize__c',
+  'gmpkg__Custom_Label__c',
+  'gmpkg__Pagination__c',
+  'gmpkg__InteractiveFilters__c',
+  'gmpkg__GridExplorer__c',
+  'gmpkg__Export__c',
+  'gmpkg__Import__c',
+  'gmpkg__EndUser_Filter__c',
+  'gmpkg__Filter_Link__c',
+  'gmpkg__AutoFill__c',
+  'gmpkg__Hidden_Columns__c',
+  'gmpkg__Default_Values__c',
+  'gmpkg__Hidden_Fields__c',
+  'gmpkg__FullRecord_Creation__c',
+  'gmpkg__Actions_As_Buttons__c',
+  'gmpkg__Record_Actions__c',
+  'gmpkg__MassClone__c',
+  'gmpkg__MassUpdate__c',
+  'gmpkg__MassDelete__c',
+  'gmpkg__ModalCreate__c',
+  'gmpkg__ModalUpdate__c',
+  'gmpkg__InlineCreate__c',
+  'gmpkg__InlineUpdate__c',
+  'gmpkg__Collapse_Groups__c',
+  'gmpkg__MultiLevel_Grouping__c',
+  'OwnerId',
+  'Owner.Username',
+  'CreatedDate',
+  'CreatedById',
+  'LastModifiedDate',
+  'LastModifiedById',
+];
+
+/** Fields added later to the package: selected only when the org has them. */
+const OPTIONAL_USER_GRID_FIELDS = [
+  'gmpkg__ReadOnly_Fields__c',
+  'gmpkg__Charts__c',
+  'gmpkg__Default_Mode__c',
+  'gmpkg__InlineDelete__c',
+  'gmpkg__Visible_Actions__c',
+];
+
 export type OutputRecord = {
   fullName: string;
   metadata: {
@@ -78,7 +147,19 @@ export type OutputRecord = {
     inlineUpdate: string;
     collapseGroups: boolean;
     multiLevelGrouping: boolean;
+    readOnlyFields: unknown;
+    charts: unknown;
+    defaultMode: string;
+    inlineDelete: string;
+    visibleActions: number;
+    userFilters: OutputUserFilter[];
   };
+};
+
+export type OutputUserFilter = {
+  name: string;
+  description: string;
+  filter: unknown;
 };
 
 export type OutputOwnerProperty = {
@@ -154,67 +235,16 @@ export default class UserGridExport extends SfCommand<boolean> {
     this.connection = flags['target-org'].getConnection(flags['api-version']);
     await this.buildCache();
 
+    const userGridFields = new Set((await this.connection.describe('gmpkg__xUser_Grid__c')).fields.map((f) => f.name));
+    const selectFields = [...USER_GRID_FIELDS, ...OPTIONAL_USER_GRID_FIELDS.filter((f) => userGridFields.has(f))].join(
+      ', '
+    );
+
     let records: Record[] = [];
 
     if (flags.name) {
       const whereCondition = `gmpkg__Developer_Name__c in ('${flags.name.split(',').join("','")}')`;
-      const soqlQuery = `SELECT Id, Name, \
-      gmpkg__Developer_Name__c, \
-      gmpkg__Object_Name__c, \
-      gmpkg__Comment__c, \
-      gmpkg__Columns__c, \
-      gmpkg__Formulas__c, \
-      gmpkg__Cell_Coloring__c, \
-      gmpkg__Column_Style__c, \
-      gmpkg__GroupBy__c, \
-      gmpkg__Aggregate__c, \
-      gmpkg__Actions__c, \
-      gmpkg__Compact_Density__c, \
-      gmpkg__FilterType__c, \
-      gmpkg__Filter__c, \
-      gmpkg__QuickFilters__c, \
-      gmpkg__Admin_Filter__c, \
-      gmpkg__Search_Fields__c, \
-      gmpkg__Sort__c, \
-      gmpkg__Record_Related_Layout__c, \
-      gmpkg__Record_Related__c, \
-      gmpkg__Custom_Icon__c, \
-      gmpkg__Frozen_Columns__c, \
-      gmpkg__Show_Column_Border__c, \
-      gmpkg__Show_Record_Details__c, \
-      gmpkg__Split_View__c, \
-      gmpkg__PageSize__c, \
-      gmpkg__Custom_Label__c, \
-      gmpkg__Pagination__c, \
-      gmpkg__InteractiveFilters__c, \
-      gmpkg__GridExplorer__c, \
-      gmpkg__Export__c, \
-      gmpkg__Import__c, \
-      gmpkg__EndUser_Filter__c, \
-      gmpkg__Filter_Link__c, \
-      gmpkg__AutoFill__c, \
-      gmpkg__Hidden_Columns__c, \
-      gmpkg__Default_Values__c, \
-      gmpkg__Hidden_Fields__c, \
-      gmpkg__FullRecord_Creation__c, \
-      gmpkg__Actions_As_Buttons__c, \
-      gmpkg__Record_Actions__c, \
-      gmpkg__MassClone__c, \
-      gmpkg__MassUpdate__c, \
-      gmpkg__MassDelete__c, \
-      gmpkg__ModalCreate__c, \
-      gmpkg__ModalUpdate__c, \
-      gmpkg__InlineCreate__c, \
-      gmpkg__InlineUpdate__c, \
-      gmpkg__Collapse_Groups__c, \
-      gmpkg__MultiLevel_Grouping__c, \
-      OwnerId, \
-      Owner.Username, \
-      CreatedDate, \
-      CreatedById, \
-      LastModifiedDate, \
-      LastModifiedById \
-      FROM gmpkg__xUser_Grid__c WHERE ${whereCondition}`;
+      const soqlQuery = `SELECT ${selectFields} FROM gmpkg__xUser_Grid__c WHERE ${whereCondition}`;
       records = (await this.connection.query(soqlQuery)).records;
     }
 
@@ -225,68 +255,14 @@ export default class UserGridExport extends SfCommand<boolean> {
       for (let i = 0; i < candidateRecords.length; i += chunkSize) {
         const chunk = candidateRecords.slice(i, i + chunkSize);
         const whereCondition = `Id in ('${chunk.map((rec) => rec.Id).join("','")}')`;
-        const soqlQuery = `SELECT Id, Name, \
-        gmpkg__Developer_Name__c, \
-        gmpkg__Object_Name__c, \
-        gmpkg__Comment__c, \
-        gmpkg__Columns__c, \
-        gmpkg__Formulas__c, \
-        gmpkg__Cell_Coloring__c, \
-        gmpkg__Column_Style__c, \
-        gmpkg__GroupBy__c, \
-        gmpkg__Aggregate__c, \
-        gmpkg__Actions__c, \
-        gmpkg__Compact_Density__c, \
-        gmpkg__FilterType__c, \
-        gmpkg__Filter__c, \
-        gmpkg__QuickFilters__c, \
-        gmpkg__Admin_Filter__c, \
-        gmpkg__Search_Fields__c, \
-        gmpkg__Sort__c, \
-        gmpkg__Record_Related_Layout__c, \
-        gmpkg__Record_Related__c, \
-        gmpkg__Custom_Icon__c, \
-        gmpkg__Frozen_Columns__c, \
-        gmpkg__Show_Column_Border__c, \
-        gmpkg__Show_Record_Details__c, \
-        gmpkg__Split_View__c, \
-        gmpkg__PageSize__c, \
-        gmpkg__Custom_Label__c, \
-        gmpkg__Pagination__c, \
-        gmpkg__InteractiveFilters__c, \
-        gmpkg__GridExplorer__c, \
-        gmpkg__Export__c, \
-        gmpkg__Import__c, \
-        gmpkg__EndUser_Filter__c, \
-        gmpkg__Filter_Link__c, \
-        gmpkg__AutoFill__c, \
-        gmpkg__Hidden_Columns__c, \
-        gmpkg__Default_Values__c, \
-        gmpkg__Hidden_Fields__c, \
-        gmpkg__FullRecord_Creation__c, \
-        gmpkg__Actions_As_Buttons__c, \
-        gmpkg__Record_Actions__c, \
-        gmpkg__MassClone__c, \
-        gmpkg__MassUpdate__c, \
-        gmpkg__MassDelete__c, \
-        gmpkg__ModalCreate__c, \
-        gmpkg__ModalUpdate__c, \
-        gmpkg__InlineCreate__c, \
-        gmpkg__InlineUpdate__c, \
-        gmpkg__Collapse_Groups__c, \
-        gmpkg__MultiLevel_Grouping__c, \
-        OwnerId, \
-        Owner.Username, \
-        CreatedDate, \
-        CreatedById, \
-        LastModifiedDate, \
-        LastModifiedById \
-        FROM gmpkg__xUser_Grid__c WHERE ${whereCondition}`;
+        const soqlQuery = `SELECT ${selectFields} FROM gmpkg__xUser_Grid__c WHERE ${whereCondition}`;
 
         const chunkRecords = (await this.connection.query(soqlQuery)).records;
         records = records.concat(chunkRecords);
       }
     }
+
+    const userFilters = await this.queryUserFilters(records);
 
     this.progress.start(0, {}, { title: 'Export progress' });
     this.progress.setTotal(records.length);
@@ -349,6 +325,22 @@ export default class UserGridExport extends SfCommand<boolean> {
           inlineUpdate: inputRec.gmpkg__InlineUpdate__c,
           collapseGroups: inputRec.gmpkg__Collapse_Groups__c,
           multiLevelGrouping: inputRec.gmpkg__MultiLevel_Grouping__c,
+          readOnlyFields: this.buildReadOnlyFields(inputRec),
+          charts: inputRec.gmpkg__Charts__c ? JSON.parse(String(inputRec.gmpkg__Charts__c)) : undefined,
+          defaultMode: inputRec.gmpkg__Default_Mode__c,
+          inlineDelete: inputRec.gmpkg__InlineDelete__c,
+          visibleActions: inputRec.gmpkg__Visible_Actions__c,
+          userFilters: userFilters
+            .filter(
+              (f) =>
+                f.gmpkg__xDataGrid_Name__c === inputRec.gmpkg__Developer_Name__c &&
+                f.gmpkg__xObject_Name__c === inputRec.gmpkg__Object_Name__c
+            )
+            .map((f) => ({
+              name: f.Name,
+              description: f.gmpkg__xPreference_Description__c,
+              filter: JSON.parse(String(f.gmpkg__xPreference_Value__c ?? '{"and":[]}')),
+            })),
         },
       };
 
@@ -358,6 +350,32 @@ export default class UserGridExport extends SfCommand<boolean> {
 
     this.progress.finish();
     return true;
+  }
+
+  private buildReadOnlyFields(inputRec: Record): unknown {
+    if (inputRec.gmpkg__ReadOnly_Fields__c) {
+      return String(inputRec.gmpkg__ReadOnly_Fields__c)
+        .split(',')
+        .map((x) => x.trim());
+    }
+  }
+
+  /** User Filters (gmpkg__xDataGrid_Preference__c) of the exported grids. */
+  private async queryUserFilters(records: Record[]): Promise<Record[]> {
+    const names = [...new Set(records.map((r) => String(r.gmpkg__Developer_Name__c)).filter(Boolean))];
+    let result: Record[] = [];
+
+    for (let i = 0; i < names.length; i += 100) {
+      const chunk = names.slice(i, i + 100).map((n) => `'${n.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`);
+      const soqlQuery = `SELECT Id, Name, gmpkg__xDataGrid_Name__c, gmpkg__xObject_Name__c, \
+        gmpkg__xPreference_Value__c, gmpkg__xPreference_Description__c \
+        FROM gmpkg__xDataGrid_Preference__c \
+        WHERE gmpkg__xPeference_Type__c = 'User Filter' AND gmpkg__xDataGrid_Name__c IN (${chunk.join(',')}) \
+        ORDER BY Name`;
+      result = result.concat((await this.connection.query(soqlQuery, { autoFetch: true, maxFetch: 100_000 })).records);
+    }
+
+    return result;
   }
 
   private buildOwner(inputRec: Record): OutputOwnerProperty {

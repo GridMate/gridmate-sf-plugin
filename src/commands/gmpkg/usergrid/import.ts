@@ -113,7 +113,23 @@ export type InputRecord = {
   inlineUpdate: string;
   collapseGroups: boolean;
   multiLevelGrouping: boolean;
+  readOnlyFields: string[] | string;
+  charts: unknown;
+  defaultMode: string;
+  inlineDelete: string;
+  visibleActions: number;
+  userFilters: InputUserFilter[];
 };
+
+export type InputUserFilter = {
+  name: string;
+  description?: string;
+  filter: unknown;
+};
+
+const USER_FILTER_OBJECT = 'gmpkg__xDataGrid_Preference__c';
+const USER_FILTER_TYPE = 'User Filter';
+const DML_CHUNK_SIZE = 200;
 
 export type OutputRelatedComponent = {
   key: string;
@@ -199,12 +215,16 @@ export default class UserGridImport extends SfCommand<boolean> {
       getFiles(flags.directory);
     }
 
+    // Grids that list related grids go last, so their child grids exist and resolve to an Id.
+    const inputs = fileList
+      .map((file) => ({ file, inputRec: JSON.parse(String(fs.readFileSync(file))) as InputRecord }))
+      .sort((a, b) => Number(a.inputRec.related?.length > 0) - Number(b.inputRec.related?.length > 0));
+
     this.progress.start(0, {}, { title: 'Import progress' });
-    this.progress.setTotal(fileList.length);
+    this.progress.setTotal(inputs.length);
 
     let index = 0;
-    for (const file of fileList) {
-      const inputRec: InputRecord = JSON.parse(String(fs.readFileSync(file)));
+    for (const { file, inputRec } of inputs) {
       this.info(` --> Importing ${String(inputRec.fullName)}`);
 
       const outputRec: Record = {
@@ -260,6 +280,11 @@ export default class UserGridImport extends SfCommand<boolean> {
         gmpkg__InlineUpdate__c: inputRec.inlineUpdate,
         gmpkg__Collapse_Groups__c: inputRec.collapseGroups,
         gmpkg__MultiLevel_Grouping__c: inputRec.multiLevelGrouping,
+        gmpkg__ReadOnly_Fields__c: this.buildReadOnlyFields(inputRec),
+        gmpkg__Charts__c: this.buildCharts(inputRec),
+        gmpkg__Default_Mode__c: inputRec.defaultMode,
+        gmpkg__InlineDelete__c: inputRec.inlineDelete,
+        gmpkg__Visible_Actions__c: inputRec.visibleActions,
       };
 
       this.progress.update(index++);
@@ -267,19 +292,42 @@ export default class UserGridImport extends SfCommand<boolean> {
       if (!(await this.saveRecord(outputRec))) {
         this.error(`Unable to import ${file}`);
       }
+
+      if (inputRec.userFilters?.length > 0) {
+        await this.saveUserFilters(inputRec);
+      }
     }
 
     this.progress.finish();
     return true;
   }
 
-  private buildOwner(inputRec: InputRecord, owner: string): OutputOwnerProperty {
+  private buildOwner(inputRec: InputRecord, owner: string): OutputOwnerProperty | undefined {
+    const username = owner || inputRec.owner?.username;
+
+    // No owner: the record is owned by the user running the import.
+    if (!username) return undefined;
+
     return {
       attributes: {
         type: 'User',
       },
-      Username: owner || String(inputRec.owner.username),
+      Username: String(username),
     };
+  }
+
+  private buildReadOnlyFields(inputRec: InputRecord): unknown {
+    if (Array.isArray(inputRec.readOnlyFields)) {
+      return inputRec.readOnlyFields.join(',');
+    }
+
+    return inputRec.readOnlyFields;
+  }
+
+  private buildCharts(inputRec: InputRecord): unknown {
+    if (inputRec.charts) {
+      return JSON.stringify(inputRec.charts);
+    }
   }
 
   private buildColumns(inputRec: InputRecord): unknown {
@@ -399,7 +447,13 @@ export default class UserGridImport extends SfCommand<boolean> {
           if (cmp.type === 'GM - User Grid') {
             const attributes = cmp.attributes as UserGridAttributes;
             if (attributes?.userGridApiName) {
-              attributes.userGridId = this.getUserGridId(attributes.userGridApiName);
+              // UserDataGridComponent also accepts a developer name, so keep it when the grid isn't in the org yet.
+              attributes.userGridId = this.getUserGridId(attributes.userGridApiName) || attributes.userGridApiName;
+              if (attributes.userGridId === attributes.userGridApiName) {
+                this.warn(
+                  `Related grid ${attributes.userGridApiName} not found; its developer name is used instead of its Id`
+                );
+              }
               delete attributes.userGridApiName;
             }
           }
@@ -446,15 +500,78 @@ export default class UserGridImport extends SfCommand<boolean> {
     try {
       if (this.connection) {
         if (!outputRec.Id) {
-          await this.connection.insert('gmpkg__xUser_Grid__c', outputRec);
+          const result = await this.connection.insert('gmpkg__xUser_Grid__c', outputRec);
+          if (!result.success) throw new Error(JSON.stringify(result.errors));
+          // Keep the cache current so a parent imported later in this run resolves this grid's Id.
+          this.userGridCache.push({ Id: result.id, gmpkg__Developer_Name__c: outputRec.gmpkg__Developer_Name__c });
         } else {
-          await this.connection.update('gmpkg__xUser_Grid__c', outputRec);
+          const result = await this.connection.update('gmpkg__xUser_Grid__c', outputRec as Record & { Id: string });
+          if (!result.success) throw new Error(JSON.stringify(result.errors));
         }
       }
       return true;
     } catch (err) {
       this.error(String(err));
     }
+  }
+
+  /**
+   * Upserts the grid's User Filters (gmpkg__xDataGrid_Preference__c), matched on Name + grid + object so that a
+   * re-run updates them instead of creating duplicates. They are owned by the user running the import.
+   */
+  private async saveUserFilters(inputRec: InputRecord): Promise<void> {
+    if (!this.connection) return;
+
+    const quote = (value: string): string => `'${value.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;
+    const existing = (
+      await this.connection.query(
+        `SELECT Id, Name FROM ${USER_FILTER_OBJECT} ` +
+          `WHERE gmpkg__xPeference_Type__c = ${quote(USER_FILTER_TYPE)} ` +
+          `AND gmpkg__xDataGrid_Name__c = ${quote(inputRec.fullName)} ` +
+          `AND gmpkg__xObject_Name__c = ${quote(inputRec.objectApiName)}`,
+        { autoFetch: true, maxFetch: 100_000 }
+      )
+    ).records;
+
+    const toInsert: Record[] = [];
+    const toUpdate: Array<Record & { Id: string }> = [];
+
+    for (const userFilter of inputRec.userFilters) {
+      const record: Record = {
+        Name: userFilter.name,
+        gmpkg__xPeference_Type__c: USER_FILTER_TYPE,
+        gmpkg__xDataGrid_Name__c: inputRec.fullName,
+        gmpkg__xObject_Name__c: inputRec.objectApiName,
+        gmpkg__xPreference_Value__c: JSON.stringify(userFilter.filter),
+        gmpkg__xPreference_Description__c: userFilter.description,
+      };
+
+      const match = existing.find((x) => x.Name === userFilter.name);
+      if (match?.Id) toUpdate.push({ ...record, Id: match.Id });
+      else toInsert.push(record);
+    }
+
+    const failures: string[] = [];
+    const collect = (chunk: Record[], results: Array<{ success: boolean; errors?: unknown }>): void => {
+      results.forEach((result, n) => {
+        if (!result.success) {
+          const errors = JSON.stringify(result.errors ?? []);
+          failures.push(`${String(chunk[n].Name)}: ${errors}`);
+        }
+      });
+    };
+
+    for (let i = 0; i < toInsert.length; i += DML_CHUNK_SIZE) {
+      const chunk = toInsert.slice(i, i + DML_CHUNK_SIZE);
+      collect(chunk, await this.connection.insert(USER_FILTER_OBJECT, chunk));
+    }
+    for (let i = 0; i < toUpdate.length; i += DML_CHUNK_SIZE) {
+      const chunk = toUpdate.slice(i, i + DML_CHUNK_SIZE);
+      collect(chunk, await this.connection.update(USER_FILTER_OBJECT, chunk));
+    }
+
+    this.info(`     ${toInsert.length} User Filter(s) created, ${toUpdate.length} updated for ${inputRec.fullName}`);
+    failures.forEach((f) => this.warn(`User Filter not saved: ${f}`));
   }
 
   private getUserGridId(userGridApiName: string): string {
