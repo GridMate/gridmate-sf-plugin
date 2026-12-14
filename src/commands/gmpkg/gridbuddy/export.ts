@@ -56,6 +56,10 @@ export default class GridBuddyExport extends SfCommand<GridBuddyExportResult> {
     }),
   };
 
+  /**
+   * Exports one definition per grid name. The grids come from --name and --query; the records --query returns also
+   * pick the definition when a grid has several (pickDefinition).
+   */
   public async run(): Promise<GridBuddyExportResult> {
     const { flags } = await this.parse(GridBuddyExport);
     const conn = flags['target-org'].getConnection(flags['api-version']);
@@ -63,8 +67,8 @@ export default class GridBuddyExport extends SfCommand<GridBuddyExportResult> {
     const query = async (soql: string): Promise<Record[]> =>
       (await conn.query(soql, { autoFetch: true, maxFetch: 1_000_000 })).records;
 
-    // Which grids
     let gridNames: string[] | undefined;
+    const queried = new Set<string>();
     if (flags.name) {
       gridNames = flags.name
         .split(',')
@@ -73,6 +77,7 @@ export default class GridBuddyExport extends SfCommand<GridBuddyExportResult> {
     }
     if (flags.query) {
       const ids = (await query(flags.query)).map((r) => String(r.Id));
+      ids.forEach((id) => queried.add(id));
       const names = new Set(gridNames ?? []);
       for (const chunk of this.chunks(ids)) {
         const records = await query(
@@ -114,23 +119,25 @@ export default class GridBuddyExport extends SfCommand<GridBuddyExportResult> {
     const userRecords = await byNames(false);
     const globalMeta = await this.queryGlobalMeta(conn, query, definitions);
 
-    // Several definitions with the same grid name each become their own grid, with a version suffix (§2 #9, #14).
     const byGrid = new Map<string, Record[]>();
     definitions.forEach((d) =>
       byGrid.set(String(d.GBLite__Grid_Name__c), [...(byGrid.get(String(d.GBLite__Grid_Name__c)) ?? []), d])
     );
 
     this.progress.start(0, {}, { title: 'Export progress' });
-    this.progress.setTotal(definitions.length);
+    this.progress.setTotal(byGrid.size);
 
     const files: string[] = [];
     for (const [gridName, records] of byGrid) {
-      const parsed = records.map((r) => ({
-        record: r,
-        def: this.parseJsonProp<JsonObject>(r.GBLite__Definition__c, {}),
-      }));
-      const versions = parsed.map((p) => String(p.def.Grid_Version ?? ''));
-      const distinctVersions = new Set(versions).size === versions.length && versions.every(Boolean);
+      const { record, def } = this.pickDefinition(
+        gridName,
+        records.map((r) => ({ record: r, def: this.parseJsonProp<JsonObject>(r.GBLite__Definition__c, {}) })),
+        queried
+      );
+      if (!def.Parent_Object_Name) {
+        this.warn(`Skipped ${String(record.Name)} (${gridName}): its definition has no Parent_Object_Name.`);
+        continue;
+      }
 
       const savedFilters = userRecords
         .filter((u) => u.GBLite__Grid_Name__c === gridName)
@@ -146,43 +153,65 @@ export default class GridBuddyExport extends SfCommand<GridBuddyExportResult> {
           }))
         );
 
-      for (const { record, def } of parsed) {
-        if (!def.Parent_Object_Name) {
-          this.warn(`Skipped ${String(record.Name)} (${gridName}): its definition has no Parent_Object_Name.`);
-          continue;
-        }
+      const owner = record.Owner as JsonObject | undefined;
+      const output: GridBuddyExportFile = {
+        Id: String(record.Id),
+        Name: String(record.Name),
+        GBLite__Grid_Name__c: gridName,
+        OwnerId: record.OwnerId as string,
+        Owner: owner ? { Username: owner.Username as string, Name: owner.Name as string } : undefined,
+        GBLite__Definition__c: def,
+        userFilters: savedFilters,
+        globalMeta: globalMeta.filter((m) => JSON.stringify(def.actions ?? '').includes(String(m.Id).slice(0, 15))),
+      };
 
-        const versionSuffix =
-          records.length > 1 ? (distinctVersions ? `v${String(def.Grid_Version)}` : String(record.Name)) : undefined;
-        const owner = record.Owner as JsonObject | undefined;
-
-        const output: GridBuddyExportFile = {
-          Id: String(record.Id),
-          Name: String(record.Name),
-          GBLite__Grid_Name__c: gridName,
-          OwnerId: record.OwnerId as string,
-          Owner: owner ? { Username: owner.Username as string, Name: owner.Name as string } : undefined,
-          versionSuffix,
-          GBLite__Definition__c: def,
-          userFilters: savedFilters,
-          globalMeta: globalMeta.filter((m) => JSON.stringify(def.actions ?? '').includes(String(m.Id).slice(0, 15))),
-        };
-
-        const file = path.join(
-          flags.directory,
-          this.fileSafe(String(def.Parent_Object_Name)),
-          `${this.fileSafe(gridName)}${versionSuffix ? `_${this.fileSafe(versionSuffix)}` : ''}.json`
-        );
-        fs.mkdirSync(path.dirname(file), { recursive: true });
-        fs.writeFileSync(file, JSON.stringify(output, null, 2));
-        files.push(file);
-        this.progress.update(files.length);
-      }
+      const file = path.join(
+        flags.directory,
+        this.fileSafe(String(def.Parent_Object_Name)),
+        `${this.fileSafe(gridName)}.json`
+      );
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify(output, null, 2));
+      files.push(file);
+      this.progress.update(files.length);
     }
 
     this.progress.finish();
     this.log(`Exported ${files.length} GridBuddy grid(s) to ${flags.directory}`);
     return { files };
+  }
+
+  /**
+   * The definition to export when several of a grid are marked default: the one selected by --query, else the highest
+   * Grid_Version. The others are reported.
+   */
+  private pickDefinition(
+    gridName: string,
+    candidates: Array<{ record: Record; def: JsonObject }>,
+    queried: Set<string>
+  ): { record: Record; def: JsonObject } {
+    if (candidates.length === 1) return candidates[0];
+
+    const version = (def: JsonObject): number => {
+      const n = Number(def.Grid_Version);
+      return Number.isFinite(n) ? n : Number.NEGATIVE_INFINITY;
+    };
+    const picked = candidates.filter((c) => queried.has(String(c.record.Id)));
+    const chosen = (picked.length > 0 ? picked : candidates).reduce((best, c) =>
+      version(c.def) > version(best.def) ? c : best
+    );
+
+    const describe = (c: { record: Record; def: JsonObject }): string =>
+      `${String(c.record.Name)}${c.def.Grid_Version !== undefined ? ` (v${String(c.def.Grid_Version)})` : ''}`;
+    this.warn(
+      `"${gridName}" has ${candidates.length} default definitions. Exported ${describe(chosen)}` +
+        `${picked.length > 0 ? ', selected by --query' : ', the highest version'}; skipped ` +
+        `${candidates
+          .filter((c) => c !== chosen)
+          .map(describe)
+          .join(', ')}. To export another one, select its Id with --query.`
+    );
+    return chosen;
   }
 
   private soqlString(value: string): string {

@@ -18,6 +18,8 @@ import { SfCommand, Flags } from '@salesforce/sf-plugins-core';
 import { Connection, Messages } from '@salesforce/core';
 import { Record } from 'jsforce';
 
+import { exportFilterLinks, exportUserFilters, PreferenceConnection } from '../../../common/preferences';
+
 Messages.importMessagesDirectory(__dirname);
 const messages = Messages.loadMessages('gmpkg', 'gmpkg.usergrid.export');
 
@@ -152,14 +154,7 @@ export type OutputRecord = {
     defaultMode: string;
     inlineDelete: string;
     visibleActions: number;
-    userFilters: OutputUserFilter[];
   };
-};
-
-export type OutputUserFilter = {
-  name: string;
-  description: string;
-  filter: unknown;
 };
 
 export type OutputOwnerProperty = {
@@ -216,6 +211,16 @@ export default class UserGridExport extends SfCommand<boolean> {
       required: true,
     }),
 
+    'include-user-filters': Flags.boolean({
+      summary: messages.getMessage('flags.includeUserFilters.summary'),
+      default: false,
+    }),
+
+    'include-filter-links': Flags.boolean({
+      summary: messages.getMessage('flags.includeFilterLinks.summary'),
+      default: false,
+    }),
+
     'api-version': Flags.orgApiVersion({
       summary: messages.getMessage('flags.orgApiVersion.summary'),
       required: true,
@@ -232,7 +237,8 @@ export default class UserGridExport extends SfCommand<boolean> {
       this.error('Missing query or api name)');
     }
 
-    this.connection = flags['target-org'].getConnection(flags['api-version']);
+    // The flag's Connection comes from the copy of @salesforce/core inside sf-plugins-core.
+    this.connection = flags['target-org'].getConnection(flags['api-version']) as unknown as Connection;
     await this.buildCache();
 
     const userGridFields = new Set((await this.connection.describe('gmpkg__xUser_Grid__c')).fields.map((f) => f.name));
@@ -261,8 +267,6 @@ export default class UserGridExport extends SfCommand<boolean> {
         records = records.concat(chunkRecords);
       }
     }
-
-    const userFilters = await this.queryUserFilters(records);
 
     this.progress.start(0, {}, { title: 'Export progress' });
     this.progress.setTotal(records.length);
@@ -330,17 +334,6 @@ export default class UserGridExport extends SfCommand<boolean> {
           defaultMode: inputRec.gmpkg__Default_Mode__c,
           inlineDelete: inputRec.gmpkg__InlineDelete__c,
           visibleActions: inputRec.gmpkg__Visible_Actions__c,
-          userFilters: userFilters
-            .filter(
-              (f) =>
-                f.gmpkg__xDataGrid_Name__c === inputRec.gmpkg__Developer_Name__c &&
-                f.gmpkg__xObject_Name__c === inputRec.gmpkg__Object_Name__c
-            )
-            .map((f) => ({
-              name: f.Name,
-              description: f.gmpkg__xPreference_Description__c,
-              filter: JSON.parse(String(f.gmpkg__xPreference_Value__c ?? '{"and":[]}')),
-            })),
         },
       };
 
@@ -349,7 +342,35 @@ export default class UserGridExport extends SfCommand<boolean> {
     });
 
     this.progress.finish();
+
+    await this.exportPreferences(records, flags);
     return true;
+  }
+
+  /**
+   * With --include-user-filters, the User Filters of the exported grids and the global ones of their objects (GridMate
+   * shows those on every grid of the object); with --include-filter-links, the grids' Quick Filter Links. Written as
+   * "sf gmpkg userfilter export" and "sf gmpkg filterlink export" write them.
+   */
+  private async exportPreferences(
+    records: Record[],
+    flags: { directory: string; 'include-user-filters': boolean; 'include-filter-links': boolean }
+  ): Promise<void> {
+    const grids = records.map((r) => ({
+      name: String(r.gmpkg__Developer_Name__c),
+      objectApiName: String(r.gmpkg__Object_Name__c),
+    }));
+    if (grids.length === 0) return;
+
+    const connection = this.connection as unknown as PreferenceConnection;
+    if (flags['include-user-filters']) {
+      const files = await exportUserFilters(connection, { kind: 'grids', grids, withGlobal: true }, flags.directory);
+      this.info(`Exported ${files.length} User Filter(s)`);
+    }
+    if (flags['include-filter-links']) {
+      const files = await exportFilterLinks(connection, { kind: 'grids', grids }, flags.directory, this);
+      this.info(`Exported ${files.length} Filter Link(s)`);
+    }
   }
 
   private buildReadOnlyFields(inputRec: Record): unknown {
@@ -358,24 +379,6 @@ export default class UserGridExport extends SfCommand<boolean> {
         .split(',')
         .map((x) => x.trim());
     }
-  }
-
-  /** User Filters (gmpkg__xDataGrid_Preference__c) of the exported grids. */
-  private async queryUserFilters(records: Record[]): Promise<Record[]> {
-    const names = [...new Set(records.map((r) => String(r.gmpkg__Developer_Name__c)).filter(Boolean))];
-    let result: Record[] = [];
-
-    for (let i = 0; i < names.length; i += 100) {
-      const chunk = names.slice(i, i + 100).map((n) => `'${n.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`);
-      const soqlQuery = `SELECT Id, Name, gmpkg__xDataGrid_Name__c, gmpkg__xObject_Name__c, \
-        gmpkg__xPreference_Value__c, gmpkg__xPreference_Description__c \
-        FROM gmpkg__xDataGrid_Preference__c \
-        WHERE gmpkg__xPeference_Type__c = 'User Filter' AND gmpkg__xDataGrid_Name__c IN (${chunk.join(',')}) \
-        ORDER BY Name`;
-      result = result.concat((await this.connection.query(soqlQuery, { autoFetch: true, maxFetch: 100_000 })).records);
-    }
-
-    return result;
   }
 
   private buildOwner(inputRec: Record): OutputOwnerProperty {

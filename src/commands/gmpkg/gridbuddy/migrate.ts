@@ -9,6 +9,15 @@ import { SfCommand, Flags } from '@salesforce/sf-plugins-core';
 import { Messages } from '@salesforce/core';
 import { DescribeSObjectResult, Field } from 'jsforce';
 
+import {
+  FileNamer,
+  FilterLinkFile,
+  filterLinkPath,
+  UserFilterFile,
+  userFilterPath,
+  writeJson,
+} from '../../../common/preferences';
+
 Messages.importMessagesDirectory(__dirname);
 const messages = Messages.loadMessages('gmpkg', 'gmpkg.gridbuddy.migrate');
 
@@ -39,6 +48,10 @@ export type GridBuddyExportFile = {
   /** Set when several definitions share the grid name: `v<Grid_Version>` or the record Name. */
   versionSuffix?: string;
   GBLite__Definition__c: JsonObject;
+  /**
+   * Users' personal saved filters. Exported for reference only: `migrate` doesn't convert them, because GridMate has
+   * no private User Filters and they would be visible to every user.
+   */
   userFilters: GbSavedFilter[];
   /** GBLite__GB_Global_Meta__c records referenced by the definition's actions. */
   globalMeta: JsonObject[];
@@ -80,7 +93,8 @@ export type Level = {
 };
 
 export type FieldProperties = { ro?: boolean; st?: string; hdn?: boolean; cw?: number };
-export type AdminFieldProperties = { lbl?: string; qf?: boolean };
+/** `dcf`: shown in the row details, not as a column. */
+export type AdminFieldProperties = { lbl?: string; qf?: boolean; dcf?: boolean };
 export type CrudSettings = {
   Is_Editable?: boolean;
   Is_Createable?: boolean;
@@ -131,17 +145,26 @@ export type FilterNode = JsonObject;
 
 export type SortEntry = { fieldApiName: string; order: 'asc' | 'desc' };
 
-export type UserFilterEntry = { name: string; description?: string; filter: FilterNode };
+export type RelatedEntry =
+  | {
+      type: 'GM - User Grid';
+      key: string;
+      label: string;
+      component: 'gmpkg:UserDataGridComponent';
+      attributes: { userGridApiName: string; adminFilter: string; density: string };
+    }
+  | {
+      type: 'Custom Component';
+      key: string;
+      name: string;
+      label: string;
+      component: 'gmpkg:RecordLayoutLWCComponent';
+      /** `recordLayout` is the layout JSON as a string; `targetId` picks the row's record. */
+      attributes: { recordLayout: string; targetId: string; density: string };
+    };
 
-export type RelatedEntry = {
-  type: 'GM - User Grid';
-  key: string;
-  label: string;
-  component: 'gmpkg:UserDataGridComponent';
-  attributes: { userGridApiName: string; adminFilter: string; density: string };
-};
-
-export type Permission = 'Enable' | 'Disable';
+/** `Inherited` takes the org-wide GridMate setting. */
+export type Permission = 'Enable' | 'Disable' | 'Inherited';
 
 export type UserGridFile = {
   fullName: string;
@@ -155,6 +178,8 @@ export type UserGridFile = {
   cellColoring?: JsonObject;
   aggregate?: { [column: string]: string };
   readOnlyFields?: string[];
+  /** Field values of a new record: `{"Problem_Set__c": "$recordId"}`. */
+  defaultValues?: { [field: string]: string };
   groupBy: string[];
   multiLevelGrouping?: boolean;
   collapseGroups?: boolean;
@@ -170,7 +195,7 @@ export type UserGridFile = {
   actions: JsonObject[];
   recordActions: JsonObject[];
   charts?: JsonObject[];
-  defaultMode?: string;
+  defaultMode?: 'read' | 'edit';
   inlineUpdate: Permission;
   modalUpdate: Permission;
   inlineCreate: Permission;
@@ -183,8 +208,9 @@ export type UserGridFile = {
   /** Spelled as `usergrid import` expects it. */
   enalbleImport: Permission;
   enableUserFilter: Permission;
+  enableFilterLink?: Permission;
   gridExplorer: Permission;
-  userFilters?: UserFilterEntry[];
+  interactiveFilters?: Permission;
 };
 
 // ---------------------------------------------------------------------------
@@ -206,6 +232,10 @@ export type Issue = { kind: IssueKind; grid: string; message: string };
 export type ConversionResult = {
   /** Parent first, then child grids. */
   grids: UserGridFile[];
+  /** The grids' User Filters, as `userfilter import` reads them. Each grid's Default filter comes first. */
+  userFilters: UserFilterFile[];
+  /** One Quick Filter Link per User Filter, as `filterlink import` reads them. */
+  filterLinks: FilterLinkFile[];
   issues: Issue[];
   source: { gridName: string; recordName: string; recordId: string; versionSuffix?: string };
 };
@@ -258,11 +288,13 @@ type GridPlan = {
   isParent: boolean;
   /** Child lookup to the parent (child grids only). */
   link?: string;
-  /** GridBuddy concatenated view → read-only grid. */
-  readOnly: boolean;
+  /** Shown as a concatenated column in GridBuddy (child records joined in one cell of the parent row). */
+  concatenated: boolean;
   file: UserGridFile;
   /** Column → the GridBuddy field it came from. */
   sources: Array<{ ref: FieldRef; column: string }>;
+  /** GridBuddy row-details fields (`dcf`), in order: shown in a layout in the row details, not as columns. */
+  details: Array<{ ref: FieldRef; column: string }>;
   relationshipName?: string;
   relatedLabel: string;
 };
@@ -280,6 +312,8 @@ type Conversion = {
   parent: GridPlan;
   plans: GridPlan[];
   targets: Map<number, LevelTarget>;
+  userFilters: UserFilterFile[];
+  filterLinks: FilterLinkFile[];
   issues: Issue[];
 };
 
@@ -288,6 +322,8 @@ type DescribeSource = { describe$(objectName: string): Promise<DescribeSObjectRe
 export type GridBuddyMigrateResult = Array<{
   source: string;
   grids: string[];
+  userFilters: string[];
+  filterLinks: string[];
   report?: string;
   error?: string;
 }>;
@@ -379,6 +415,14 @@ const GB_OPERATORS: { [label: string]: GbOperator } = {
 };
 
 const DATE_TOKEN = /^\$(Date\.today|DateTime\.now)\(\)\s*(?:([+-])\s*(\d+))?$/i;
+/** Salesforce relative date literals: `THIS_FISCAL_YEAR`, `LAST_N_DAYS:30`, `N_FISCAL_YEARS_AGO:2`… */
+const SOQL_DATE_LITERAL = new RegExp(
+  '^(?:YESTERDAY|TODAY|TOMORROW|(?:LAST|THIS|NEXT)_(?:WEEK|MONTH|QUARTER|YEAR|FISCAL_QUARTER|FISCAL_YEAR)|' +
+    '(?:LAST|NEXT)_90_DAYS|' +
+    '(?:(?:LAST|NEXT)_N_(?:DAYS|WEEKS|MONTHS|QUARTERS|YEARS|FISCAL_QUARTERS|FISCAL_YEARS)|' +
+    'N_(?:DAYS|WEEKS|MONTHS|QUARTERS|YEARS|FISCAL_QUARTERS|FISCAL_YEARS)_AGO):\\d+)$',
+  'i'
+);
 
 const PICKLIST_VALUE_OPERATORS = new Set(['=', '!=', 'in', 'not in', 'includes', 'excludes']);
 const LIST_OPERATORS = new Set(['in', 'not in', 'includes', 'excludes']);
@@ -510,6 +554,8 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
 
     this.connection = flags['target-org'].getConnection(flags['api-version']);
     const results: GridBuddyMigrateResult = [];
+    /** One namer for the run: two GridBuddy grids can give User Filters of the same name on the same grid. */
+    const namer = new FileNamer();
 
     for (const source of this.listJsonFiles(flags.file)) {
       const input = JSON.parse(fs.readFileSync(source, 'utf8')) as GridBuddyExportFile;
@@ -530,6 +576,17 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
           written.push(file);
         }
 
+        const userFilters = result.userFilters.map((f) => {
+          const file = userFilterPath(flags.directory, f, namer);
+          writeJson(file, f);
+          return file;
+        });
+        const filterLinks = result.filterLinks.map((l) => {
+          const file = filterLinkPath(flags.directory, l, namer);
+          writeJson(file, l);
+          return file;
+        });
+
         const reportFile = path.join(flags.directory, `${result.grids[0].fullName}.report.md`);
         fs.writeFileSync(reportFile, this.renderReport(result));
 
@@ -537,18 +594,18 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
         this.log(
           `${input.GBLite__Grid_Name__c}${input.versionSuffix ? ` ${input.versionSuffix}` : ''}: ` +
             `${result.grids.length} User Grid(s), ` +
-            `${result.grids.reduce((n, g) => n + (g.userFilters?.length ?? 0), 0)} User Filter(s); ` +
+            `${userFilters.length} User Filter(s), ${filterLinks.length} Filter Link(s); ` +
             `${count('dropped-field')} dropped field(s), ${count('skipped')} left out, ${count(
               'manual'
             )} manual step(s). ` +
             `Report: ${reportFile}`
         );
 
-        results.push({ source, grids: written, report: reportFile });
+        results.push({ source, grids: written, userFilters, filterLinks, report: reportFile });
       } catch (e) {
         const message = e instanceof Error ? e.message : String(e);
         this.warn(`${source}: ${message}`);
-        results.push({ source, grids: [], error: message });
+        results.push({ source, grids: [], userFilters: [], filterLinks: [], error: message });
       }
     }
 
@@ -573,12 +630,12 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
   // Conversion of one GridBuddy definition
   // ===========================================================================
 
+  /**
+   * Converts one GridBuddy definition into User Grid files and the issues to report. Grids with related entries (child
+   * grids, the row-details layout) show them as tabs.
+   */
   private async convertGridBuddy(file: GridBuddyExportFile): Promise<ConversionResult> {
-    const model = this.parseDefinition(
-      file.GBLite__Grid_Name__c,
-      file.GBLite__Definition__c,
-      (file.userFilters ?? []).map((u) => u.filter)
-    );
+    const model = this.parseDefinition(file.GBLite__Grid_Name__c, file.GBLite__Definition__c);
 
     await this.loadSchema(file, model);
 
@@ -590,6 +647,8 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
       parent,
       plans: [parent],
       targets: new Map([[1, { level: model.levels[0], grid: parent, prefix: '' }]]),
+      userFilters: [],
+      filterLinks: [],
       issues: [],
     };
 
@@ -602,10 +661,14 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
     this.applyCharts(ctx);
     this.applyActions(ctx);
     this.linkChildren(ctx);
+    this.applyRowDetails(ctx);
+    ctx.plans.filter((p) => p.file.related.length > 0).forEach((p) => (p.file.relatedLayout = 'Tabs'));
     this.reportManualItems(ctx);
 
     return {
       grids: ctx.plans.filter((p) => this.isEmitted(p)).map((p) => p.file),
+      userFilters: ctx.userFilters,
+      filterLinks: ctx.filterLinks,
       issues: ctx.issues,
       source: {
         gridName: model.gridName,
@@ -622,7 +685,10 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
     }
   }
 
-  /** Describes every object and lookup path the conversion will look at. */
+  /**
+   * Describes every object and lookup path the conversion will look at: each field's own object and, for a lookup, its
+   * target object too (read-only name paths, colour rules).
+   */
   private async loadSchema(file: GridBuddyExportFile, model: GbModel): Promise<void> {
     const parent = await this.loadObject(model.parentObject);
     if (!parent) throw new Error(`Object ${model.parentObject} doesn't exist in the target org`);
@@ -637,7 +703,6 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
     for (const ref of this.allRefs(file, model)) {
       const level = this.levelOf(model, ref);
       if (!level) continue;
-      // Load the field's own object and, for lookups, the target object (for read-only name paths and colour rules).
       await this.loadPath(level.object, ref.field);
     }
   }
@@ -650,7 +715,7 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
     };
 
     this.sortedFieldKeys(model.def).forEach((k) => add(model.def[k], false));
-    for (const filter of [...model.adminFilters, ...(file.userFilters ?? []).map((u) => u.filter)]) {
+    for (const filter of model.adminFilters) {
       Object.entries(filter)
         .filter(([k]) => /^(FilterField|Order_By_Field|Group_By_Field)_\d/.test(k))
         .forEach(([, v]) => add(v, true));
@@ -669,6 +734,10 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
 
   // -- grids ------------------------------------------------------------------
 
+  /**
+   * A User Grid file with GridBuddy's page size and every permission off. Density is always comfy: GridBuddy's
+   * Compact_View is not carried over.
+   */
   private newFile(
     file: GridBuddyExportFile,
     model: GbModel,
@@ -694,7 +763,7 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
       filter: { type: 'Advanced', value: { and: [] } },
       searchFields: nameField ? [nameField] : [],
       pageSize: Number.parseInt(String(def.Page_Size), 10) || 10,
-      denstity: this.toBool(def.Compact_View) ? 'compact' : 'comfy',
+      denstity: 'comfy',
       related: [],
       actions: [],
       recordActions: [],
@@ -723,14 +792,18 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
       object: parentObject,
       level: model.levels[0],
       isParent: true,
-      readOnly: false,
+      concatenated: false,
       file: this.newFile(file, model, fullName, label, parentObject),
       sources: [],
+      details: [],
       relatedLabel: label,
     };
   }
 
-  /** One child grid per child level; unrelated levels become parent lookup columns or child grids. */
+  /**
+   * One child grid per child level; unrelated levels become parent lookup columns (`Account.Name` on the parent grid)
+   * or child grids.
+   */
   // eslint-disable-next-line complexity
   private planChildren(ctx: Conversion): void {
     const { model, parent } = ctx;
@@ -756,7 +829,6 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
         const pointsToLevel = (lookup?.referenceTo ?? []).some((t) => t.toLowerCase() === describe.name.toLowerCase());
 
         if (rel.unrelatedField?.toLowerCase() === 'id' && lookup?.relationshipName && pointsToLevel) {
-          // Parent lookup: columns become `Account.Name` on the parent grid.
           ctx.targets.set(level.index, { level, grid: parent, prefix: `${lookup.relationshipName}.` });
           continue;
         }
@@ -818,9 +890,10 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
         level: child.level,
         isParent: false,
         link: child.link,
-        readOnly: crud.Flat_View_Type === 'concatenated',
+        concatenated: crud.Flat_View_Type === 'concatenated',
         file: this.newFile(ctx.file, model, fullName, childLabel, child.object),
         sources: [],
+        details: [],
         relationshipName: relationship?.relationshipName ?? undefined,
         relatedLabel,
       };
@@ -853,6 +926,13 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
 
   // -- columns ----------------------------------------------------------------
 
+  /**
+   * Splits GridBuddy's columns between the grids. A level that can't be placed was already reported. An `Id` column is
+   * dropped (GridMate opens the record from its name), except `Account:Id:unrelated`, which is the parent lookup itself.
+   *
+   * Row-details fields (`dcf`) go to the plan's details, not the columns. One on a related record is reported and left
+   * out: gmpkg:RecordLayoutLWCComponent shows only the object's own fields, and a dotted path breaks the layout.
+   */
   private buildColumns(ctx: Conversion): void {
     const { def, model } = ctx;
 
@@ -862,14 +942,13 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
 
       const level = this.levelOf(model, ref);
       const target = level ? ctx.targets.get(level.index) : undefined;
-      if (!target) continue; // reported with the level
+      if (!target) continue;
 
       const grid = target.grid;
       let fieldPath = `${target.prefix}${ref.field}`;
 
       if (ref.field.toLowerCase() === 'id') {
-        if (!target.prefix) continue; // GridMate opens the record from its name
-        // `Account:Id:unrelated` is the parent lookup itself
+        if (!target.prefix) continue;
         fieldPath = String(model.relationships[ref.object]?.parentField);
       }
 
@@ -881,6 +960,20 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
           grid.file.label,
           `${grid.object}.${fieldPath} doesn't exist (GridBuddy column ${ref.raw})`
         );
+        continue;
+      }
+
+      if (model.adminFieldProperties[this.propertyKeyOf(ref)]?.dcf === true) {
+        if (resolved.isPath) {
+          this.addIssue(
+            ctx,
+            'skipped',
+            grid.file.label,
+            `Row-details field ${resolved.path} left out: the row-details layout shows only ${grid.object} fields`
+          );
+        } else if (!grid.details.some((d) => d.column === resolved.path)) {
+          grid.details.push({ ref, column: resolved.path });
+        }
         continue;
       }
 
@@ -899,6 +992,10 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
     }
   }
 
+  /**
+   * Labels, totals and read-only flags of the columns. A read-only lookup is listed under both its Id and its name path,
+   * because GridMate checks both (§5.5).
+   */
   private applyColumnProperties(ctx: Conversion, plan: GridPlan): void {
     const labels: { [column: string]: string } = {};
     const aggregate: { [column: string]: string } = {};
@@ -915,7 +1012,7 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
         readOnly.push(column);
         const field = this.resolveField(plan.object, column)?.field;
         const namePath = field ? this.lookupNamePath(column, field) : undefined;
-        if (namePath) readOnly.push(namePath); // package bug: both names are checked (§5.5)
+        if (namePath) readOnly.push(namePath);
       }
 
       const summary = String(props.st ?? '').toUpperCase();
@@ -944,41 +1041,42 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
 
   // -- settings (§4.1) --------------------------------------------------------
 
+  /**
+   * GridBuddy's grid settings and per-object overrides (§4.1).
+   *
+   * - Mass Create (a new record per ticked row) is GridMate's inline create, unless the object can't be created.
+   * - Mass Clone copies the ticked records, which GridBuddy can't do, so the org-wide setting applies.
+   * - The grid opens in read mode unless GridBuddy opened in edit mode and the records are editable.
+   */
   private applySettings(ctx: Conversion): void {
     const def = ctx.def;
     const gridEditable = this.toBool(def.Is_Editable);
     const gridCreatable = this.toBool(def.Is_Createable);
-    const childPlans = ctx.plans.filter((p) => !p.isParent && this.isEmitted(p));
 
     for (const plan of ctx.plans) {
       const crud = ctx.model.crudSettings[plan.key] ?? {};
-      const editable =
-        !plan.readOnly && (crud.Is_Editable !== undefined ? this.toBool(crud.Is_Editable) : gridEditable);
-      const creatable =
-        !plan.readOnly && (crud.Is_Createable !== undefined ? this.toBool(crud.Is_Createable) : gridCreatable);
-      const deletes = !plan.readOnly && this.toBool(def.Enable_Deletes);
+      const editable = crud.Is_Editable !== undefined ? this.toBool(crud.Is_Editable) : gridEditable;
+      const creatable = crud.Is_Createable !== undefined ? this.toBool(crud.Is_Createable) : gridCreatable;
+      const massCreates =
+        this.toBool(def.Enable_Mass_Creates) && (crud.Is_Createable === undefined || this.toBool(crud.Is_Createable));
+      const deletes = this.toBool(def.Enable_Deletes);
       const f = plan.file;
 
       f.inlineUpdate = this.perm(editable);
       f.modalUpdate = this.perm(editable);
-      f.inlineCreate = this.perm(creatable);
+      f.inlineCreate = this.perm(creatable || massCreates);
       f.modalCreate = this.perm(creatable);
       f.inlineDelete = this.perm(deletes);
-      f.massDelete = this.perm(!plan.readOnly && this.toBool(def.Enable_Delete_All));
-      f.massUpdate = this.perm(!plan.readOnly && this.toBool(def.Enable_Mass_Updates));
-      f.massClone = this.perm(!plan.readOnly && this.toBool(def.Enable_Mass_Creates));
+      f.massDelete = this.perm(this.toBool(def.Enable_Delete_All));
+      f.massUpdate = this.perm(this.toBool(def.Enable_Mass_Updates));
+      f.massClone = 'Inherited';
       f.enableExport = this.perm(this.toBool(def.Enable_Export));
       f.enalbleImport = 'Disable';
       f.enableUserFilter = this.perm(this.toBool(def.Enable_User_Defined_Filtering));
       f.gridExplorer = this.perm(this.toBool(def.Enable_User_Defined_Cols));
-      if (this.toBool(def.Edit_By_Default) && editable) f.defaultMode = 'edit';
+      f.defaultMode = this.toBool(def.Edit_By_Default) && editable ? 'edit' : 'read';
 
-      if (plan.isParent) {
-        f.showRecordDetails = this.toBool(def.Show_Record_Details);
-        if (childPlans.length > 0) {
-          f.relatedLayout = def.Is_All_Expanded === 'Show_Related_Expanded' ? 'Stacked' : 'Accordion';
-        }
-      }
+      if (plan.isParent) f.showRecordDetails = this.toBool(def.Show_Record_Details);
     }
   }
 
@@ -1091,34 +1189,20 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
     return outcomes;
   }
 
+  /**
+   * The Default filter's sort and grouping go on the grids (§4.2). A lookup sorts on the related record's name, as
+   * GridMate does itself: on the lookup, SOQL sorts by record Id.
+   *
+   * Its criteria don't go on the grid: GridMate applies the grid's own filter (`Filter__c`) underneath every User Filter,
+   * so users could never see records outside it. The criteria become a User Filter with a Quick Filter Link instead
+   * (applyUserFilters), and the grid's own filter stays empty.
+   */
   // eslint-disable-next-line complexity
   private applyDefaultFilter(ctx: Conversion): void {
     const { parent } = ctx;
-    const defaultFilter = ctx.model.adminFilters.find(
-      (f) =>
-        String(f.FilterName ?? '')
-          .trim()
-          .toLowerCase() === DEFAULT_FILTER_NAME.toLowerCase()
-    );
+    const defaultFilter = ctx.model.adminFilters.find((f) => this.isDefaultFilter(f));
     if (!defaultFilter) return;
 
-    for (const [gridKey, outcome] of this.convertFilter(ctx, defaultFilter)) {
-      const plan = this.planOf(ctx, gridKey);
-      if (!this.isEmitted(plan)) continue;
-      if (outcome.error) {
-        this.addIssue(
-          ctx,
-          'skipped',
-          plan.file.label,
-          `"${DEFAULT_FILTER_NAME}" criteria left out (the grid shows all records): ${outcome.error}`
-        );
-      } else {
-        plan.file.filter = { type: 'Advanced', value: this.asFilterValue(outcome.node) };
-      }
-      outcome.notes.forEach((n) => this.addIssue(ctx, 'warning', plan.file.label, `"${DEFAULT_FILTER_NAME}": ${n}`));
-    }
-
-    // Sort and grouping of the Default filter go on the grids (§4.2).
     for (const plan of ctx.plans) {
       const sort: SortEntry[] = [];
 
@@ -1136,7 +1220,9 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
           }
           const order =
             String(defaultFilter[`Sort_Order_${index}${suffix}`] ?? '').toLowerCase() === 'desc' ? 'desc' : 'asc';
-          if (!sort.some((s) => s.fieldApiName === column.column)) sort.push({ fieldApiName: column.column, order });
+          const field = this.resolveField(plan.object, column.column)?.field;
+          const fieldApiName = (field && this.lookupNamePath(column.column, field)) ?? column.column;
+          if (!sort.some((s) => s.fieldApiName === fieldApiName)) sort.push({ fieldApiName, order });
         }
       }
 
@@ -1165,76 +1251,79 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
     if (groupBy.length > 0) parent.file.collapseGroups = !this.toBool(ctx.def.Show_Groupings_Expanded);
   }
 
-  /** Other admin filters and users' saved filters become User Filters (criteria only). */
+  /**
+   * Admin filters, the Default filter first, become User Filters (criteria only), each with a Quick Filter Link.
+   * Users' personal saved filters are not migrated: GridMate has no private User Filters, so every user would see and
+   * could edit them.
+   *
+   * One GridBuddy filter can produce a part per grid (parent criteria, child criteria); the parts share one name.
+   * Filters with the same name and criteria are kept once; the same name with other criteria gets a counter. A Default
+   * filter with only sort and grouping is skipped: the grid shows all records anyway.
+   */
   // eslint-disable-next-line complexity
   private applyUserFilters(ctx: Conversion): void {
-    type Candidate = { filter: GbFilter; name: string; description: string; owner?: string };
+    type Candidate = { filter: GbFilter; name: string };
 
-    const candidates: Candidate[] = [
-      ...ctx.model.adminFilters
-        .filter(
-          (f) =>
-            String(f.FilterName ?? '')
-              .trim()
-              .toLowerCase() !== DEFAULT_FILTER_NAME.toLowerCase()
-        )
-        .map((f) => ({ filter: f, name: String(f.FilterName ?? '').trim(), description: 'GridBuddy admin filter' })),
-      ...(ctx.file.userFilters ?? []).map((u) => ({
-        filter: u.filter,
-        name: String(u.filter.FilterName ?? '').trim(),
-        description: `GridBuddy filter saved by ${u.ownerName ?? 'a user'}`,
-        owner: u.ownerName,
-      })),
-    ].filter((c) => c.name);
+    const candidates: Candidate[] = ctx.model.adminFilters
+      .map((f) => ({ filter: f, name: String(f.FilterName ?? '').trim() }))
+      .filter((c) => c.name)
+      .sort((a, b) => Number(this.isDefaultFilter(b.filter)) - Number(this.isDefaultFilter(a.filter)));
 
-    // A GridBuddy filter can produce a part per grid (parent criteria, child criteria). The name is chosen once for
-    // all parts, so the parent and child User Filters of one GridBuddy filter always share it.
+    const saved = ctx.file.userFilters ?? [];
+    if (saved.length > 0) {
+      this.addIssue(
+        ctx,
+        'skipped',
+        ctx.parent.file.label,
+        `${saved.length} personal saved filter(s) not migrated: GridMate User Filters are shared, so every user ` +
+          'would see them. Recreate the ones still needed as admin filters.'
+      );
+    }
+
     type Accepted = { baseName: string; name: string; signature: string };
     const accepted: Accepted[] = [];
-    const perGrid = new Map<string, UserFilterEntry[]>();
+    type Entry = { name: string; description: string; filter: FilterNode };
+    const perGrid = new Map<string, Entry[]>();
 
     for (const candidate of candidates) {
-      const who = candidate.owner ? ` (saved by ${candidate.owner})` : ' (admin filter)';
       const parts = new Map<string, FilterNode>();
 
       for (const [gridKey, outcome] of this.convertFilter(ctx, candidate.filter)) {
         const plan = this.planOf(ctx, gridKey);
         if (!this.isEmitted(plan)) continue;
-        if (!plan.isParent && !outcome.node && !outcome.error) continue; // nothing for this child
+        if (!plan.isParent && !outcome.node && !outcome.error) continue;
 
         if (outcome.error) {
           this.addIssue(
             ctx,
             'skipped',
             plan.file.label,
-            `User Filter "${candidate.name}"${who} left out: ${outcome.error}`
+            `User Filter "${candidate.name}" (admin filter) left out: ${outcome.error}`
           );
           continue;
         }
         outcome.notes.forEach((n) =>
-          this.addIssue(ctx, 'warning', plan.file.label, `User Filter "${candidate.name}"${who}: ${n}`)
+          this.addIssue(ctx, 'warning', plan.file.label, `User Filter "${candidate.name}" (admin filter): ${n}`)
         );
         parts.set(gridKey, this.asFilterValue(outcome.node));
       }
 
       if (parts.size === 0) continue;
+      if (this.isDefaultFilter(candidate.filter) && [...parts.values()].every((n) => this.isEmptyFilter(n))) continue;
 
-      // Same name and same criteria (users often keep copies of an admin filter): keep one.
       const signature = JSON.stringify([...parts]);
       const sameName = accepted.filter((a) => a.baseName === candidate.name);
       if (sameName.some((a) => a.signature === signature)) continue;
 
-      // Same name, different criteria: add the owner's name, then a counter.
       let name = candidate.name;
-      if (accepted.some((a) => a.name === name)) {
-        const base = candidate.owner ? `${candidate.name} (${candidate.owner})` : candidate.name;
-        name = base;
-        for (let i = 2; accepted.some((a) => a.name === name); i++) name = `${base} ${i}`;
-      }
+      for (let i = 2; accepted.some((a) => a.name === name); i++) name = `${candidate.name} ${i}`;
       accepted.push({ baseName: candidate.name, name, signature });
 
       for (const [gridKey, filter] of parts) {
-        perGrid.set(gridKey, [...(perGrid.get(gridKey) ?? []), { name, description: candidate.description, filter }]);
+        const description = this.isDefaultFilter(candidate.filter)
+          ? 'GridBuddy Default filter (the view the grid opened on)'
+          : 'GridBuddy admin filter';
+        perGrid.set(gridKey, [...(perGrid.get(gridKey) ?? []), { name, description, filter }]);
       }
     }
 
@@ -1242,7 +1331,29 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
       const plan = this.planOf(ctx, gridKey);
       if (entries.length === 0) continue;
 
-      plan.file.userFilters = entries;
+      for (const entry of entries) {
+        const userFilter: UserFilterFile = {
+          name: entry.name,
+          objectApiName: plan.file.objectApiName,
+          gridName: plan.file.fullName,
+          description: entry.description,
+          value: entry.filter,
+        };
+        ctx.userFilters.push(userFilter);
+        ctx.filterLinks.push({
+          name: entry.name,
+          objectApiName: plan.file.objectApiName,
+          gridName: plan.file.fullName,
+          value: null,
+          userFilter: {
+            name: userFilter.name,
+            objectApiName: userFilter.objectApiName,
+            gridName: userFilter.gridName,
+            value: userFilter.value,
+          },
+        });
+      }
+      plan.file.enableFilterLink = 'Enable';
       if (plan.file.enableUserFilter !== 'Enable') {
         plan.file.enableUserFilter = 'Enable';
         this.addIssue(
@@ -1265,8 +1376,10 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
 
   // -- colours, charts, actions -----------------------------------------------
 
+  /**
+   * Colour rules onto the grids. Notes are grouped per grid and note, so 30 blank-check rules give one report line.
+   */
   private applyColors(ctx: Conversion): void {
-    // Notes are grouped per grid and note, so 30 blank-check rules give one line, not 30.
     const grouped = new Map<string, { grid: string; note: string; rules: string[] }>();
 
     for (const rule of ctx.model.colorCoding) {
@@ -1342,6 +1455,11 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
 
   // -- related grids (§5.9) ---------------------------------------------------
 
+  /**
+   * One tab per child grid on the parent, filtered on `<lookup> = $recordId` (§5.9). A child grid where records can be
+   * created gets the same lookup as a default value: without it, a new record's lookup stays empty and the record drops
+   * out of the tab. `$recordId` is resolved per tab, like the tab's filter.
+   */
   private linkChildren(ctx: Conversion): void {
     for (const plan of ctx.plans) {
       if (plan.isParent || !this.isEmitted(plan)) continue;
@@ -1354,34 +1472,93 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
         attributes: {
           userGridApiName: plan.file.fullName,
           adminFilter: JSON.stringify({ [String(plan.link)]: { operator: '=', value: '$recordId' } }),
-          density: 'compact',
+          density: 'comfy',
         },
       };
 
       ctx.parent.file.related.push(entry);
+
+      const f = plan.file;
+      if (f.inlineCreate === 'Enable' || f.modalCreate === 'Enable') {
+        f.defaultValues = { ...f.defaultValues, [String(plan.link)]: '$recordId' };
+      }
     }
   }
 
-  private reportManualItems(ctx: Conversion): void {
-    const quickFilters = Object.entries(ctx.model.adminFieldProperties)
-      .filter(([, p]) => p.qf === true)
-      .map(([k]) => k);
-    if (quickFilters.length > 0) {
+  /**
+   * GridBuddy's row-details fields go in a layout shown in each row's details, first in the related list, rendered by
+   * gmpkg:RecordLayoutLWCComponent from inline JSON (no Record_Layout__mdt, which DML can't create). Show Record
+   * Details is turned off on that grid: it would add the page layout in front, so users would see the fields twice.
+   *
+   * The component doesn't read the grid's read-only list, so a field read-only in GridBuddy gets its own rule,
+   * `Id != null`, which is always true.
+   */
+  private applyRowDetails(ctx: Conversion): void {
+    const alwaysReadOnly: FilterNode = { Id: { operator: '!=', value: null } };
+
+    for (const plan of ctx.plans) {
+      if (plan.details.length === 0 || !this.isEmitted(plan)) continue;
+
+      const items = plan.details.map(({ ref, column }) => {
+        const key = this.propertyKeyOf(ref);
+        const label = ctx.model.adminFieldProperties[key]?.lbl;
+        const readOnly = ctx.model.fieldProperties[key]?.ro === true;
+        return { apiName: column, ...(label ? { label } : {}), ...(readOnly ? { readOnly: alwaysReadOnly } : {}) };
+      });
+      const rows: JsonObject[][] = [];
+      for (let i = 0; i < items.length; i += 2) rows.push(items.slice(i, i + 2));
+
+      const layout = { sections: [{ name: 'details', label: 'Details', active: true, cols: 2, rows }] };
+      plan.file.related.unshift({
+        type: 'Custom Component',
+        key: 'gbRowDetails',
+        name: 'GridBuddy_Row_Details',
+        label: 'Details',
+        component: 'gmpkg:RecordLayoutLWCComponent',
+        attributes: { recordLayout: JSON.stringify(layout), targetId: '$recordId', density: 'comfy' },
+      });
+      plan.file.showRecordDetails = false;
+
       this.addIssue(
         ctx,
-        'manual',
-        ctx.parent.file.label,
-        `GridBuddy quick filters on ${quickFilters.join(', ')}: set up Interactive Filters in GridMate if needed`
+        'warning',
+        plan.file.label,
+        `Row details: ${plan.details.map((d) => d.column).join(', ')} shown in a "Details" layout, not as columns; ` +
+          "Show Record Details turned off so they don't show twice"
+      );
+    }
+  }
+
+  /**
+   * Report lines for GridBuddy features with no full equivalent. Quick filters (toolbar filters on chosen columns) turn
+   * on Interactive Filters, an on/off switch per grid with no field list.
+   */
+  private reportManualItems(ctx: Conversion): void {
+    for (const plan of ctx.plans) {
+      if (!this.isEmitted(plan)) continue;
+      const quickFilters = plan.sources
+        .filter(({ ref }) => ctx.model.adminFieldProperties[this.propertyKeyOf(ref)]?.qf === true)
+        .map(({ column }) => column);
+      if (quickFilters.length === 0) continue;
+
+      plan.file.interactiveFilters = 'Enable';
+      this.addIssue(
+        ctx,
+        'warning',
+        plan.file.label,
+        `GridBuddy quick filters on ${quickFilters.join(
+          ', '
+        )}: Interactive Filters turned on (GridMate has no field list)`
       );
     }
 
     for (const plan of ctx.plans) {
-      if (plan.readOnly && plan.file.columns.length > 0) {
+      if (plan.concatenated && plan.file.columns.length > 0) {
         this.addIssue(
           ctx,
           'warning',
           plan.file.label,
-          'Shown as a concatenated column in GridBuddy: migrated as a read-only child grid'
+          'Shown as a concatenated column of the parent row in GridBuddy: migrated as a child grid'
         );
       }
     }
@@ -1446,11 +1623,14 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
     return observed;
   }
 
-  private parseDefinition(gridName: string, def: JsonObject, savedFilters: GbFilter[]): GbModel {
+  /**
+   * Parses a GridBuddy definition. Columns are grouped by level key in order of first appearance. Levels are numbered
+   * from what the filters say first, then the remaining keys in column order.
+   */
+  private parseDefinition(gridName: string, def: JsonObject): GbModel {
     const parentObject = String(def.Parent_Object_Name);
     const adminFilters = this.parseJsonProp<GbFilter[]>(def.AdminFilters, []);
 
-    // Columns, grouped by level key in order of first appearance.
     const columnsByKey = new Map<string, FieldRef[]>([[parentObject, []]]);
     for (const key of this.sortedFieldKeys(def)) {
       const ref = this.parseFieldRef(String(def[key]), false);
@@ -1461,9 +1641,8 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
       columnsByKey.get(levelKey)?.push(ref);
     }
 
-    // Level numbers: what filters say first, then the remaining keys in column order.
     const byIndex = new Map<number, string>([[1, parentObject]]);
-    for (const [index, key] of this.observedLevels([...adminFilters, ...savedFilters])) {
+    for (const [index, key] of this.observedLevels(adminFilters)) {
       if (index > 1 && ![...byIndex.values()].includes(key)) byIndex.set(index, key);
     }
 
@@ -1651,6 +1830,18 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
   }
 
   /** Top-level filter JSON must be a junction. */
+  private isDefaultFilter(filter: GbFilter): boolean {
+    return (
+      String(filter.FilterName ?? '')
+        .trim()
+        .toLowerCase() === DEFAULT_FILTER_NAME.toLowerCase()
+    );
+  }
+
+  private isEmptyFilter(node: FilterNode): boolean {
+    return this.isJunction(node) && Object.values(node).every((v) => Array.isArray(v) && v.length === 0);
+  }
+
   private asFilterValue(node: FilterNode | undefined): FilterNode {
     if (!node) return { and: [] };
     return this.isJunction(node) ? node : { and: [node] };
@@ -1823,6 +2014,7 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
     }
 
     if (type === 'date' || type === 'datetime') {
+      if (SOQL_DATE_LITERAL.test(value)) return value.toUpperCase();
       let date = value;
       const us = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(value);
       if (us) date = `${us[3]}-${us[1].padStart(2, '0')}-${us[2].padStart(2, '0')}`;
@@ -1851,6 +2043,11 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
   /**
    * Converts one GridBuddy condition into GridMate SOQL filter JSON (§4.4, §5.1–5.4).
    *
+   * - `$User.Name` or `$User.Id` on any lookup is the current user's Id.
+   * - Several values on a number or date become an `or` of `=`: `in` is always quoted, which fails on numbers.
+   * - Several names on a lookup also become an `or` of `=`: GridMate matches a name on a lookup only outside `in`.
+   * - `includes` / `excludes` names on a lookup become `in` / `not in` on the name path.
+   *
    * Returns `undefined` for a condition that matches everything (e.g. `contains ""`).
    * Throws a `FilterError` when the condition can't be converted.
    */
@@ -1873,17 +2070,14 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
     let value = rawValue === null || rawValue === undefined ? '' : String(rawValue).trim();
     if (value.toLowerCase() === 'null') value = '';
 
-    // $User tokens
     const userToken = /^\$User\.(\w+)(?:\(\))?$/i.exec(value);
     if (userToken) {
       if (op !== 'eq' && op !== 'ne') throw new FilterError(`"${gbOperator} ${value}" is not supported`);
       const userField = userToken[1];
-      const isUserLookup = type === 'reference' && (field.referenceTo ?? []).includes('User');
-      const token = isUserLookup && /^(name|id)$/i.test(userField) ? '$USER.Id' : `$USER.${userField}`;
+      const token = type === 'reference' && /^(name|id)$/i.test(userField) ? '$USER.Id' : `$USER.${userField}`;
       return this.soqlCondition(fieldPath, op === 'eq' ? '=' : '!=', token);
     }
 
-    // $Date / $DateTime tokens
     if (value.startsWith('$')) {
       if (!DATE_TOKEN.test(value)) throw new FilterError(`Token "${value}" is not supported`);
       if (type !== 'date' && type !== 'datetime')
@@ -1925,7 +2119,6 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
         } else if (exact.length > 1 && quoted && type !== 'reference') {
           nodes.push(this.soqlCondition(fieldPath, eq ? 'in' : 'not in', this.inList(exact)));
         } else {
-          // Numbers, dates and lookups: `in` is always quoted (fails on numbers) and name matching only works with `=`.
           nodes.push(...exact.map((v) => this.soqlCondition(fieldPath, eq ? '=' : '!=', v)));
         }
 
@@ -1959,10 +2152,13 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
       case 'excludes': {
         const values = this.splitValues(value);
         if (values.length === 0) throw new FilterError(`"${gbOperator}" without a value on ${fieldPath}`);
+        const include = op === 'includes';
+
+        const namePath = type === 'reference' ? this.lookupNamePath(fieldPath, field) : undefined;
+        if (namePath) return this.soqlCondition(namePath, include ? 'in' : 'not in', this.inList(values));
         if (!quoted || type === 'reference')
           throw new FilterError(`"${gbOperator}" is not supported on ${type} field ${fieldPath}`);
 
-        const include = op === 'includes';
         if (type === 'multipicklist') {
           return this.soqlCondition(fieldPath, include ? 'includes' : 'excludes', this.inList(values));
         }
@@ -2003,7 +2199,10 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
     return this.soqlCondition(resolved.path, '=', token);
   }
 
-  /** Checks a finished filter, whatever produced it (§7.2). Throws a `FilterError` for the first problem found. */
+  /**
+   * Checks a finished filter, whatever produced it (§7.2). Throws a `FilterError` for the first problem found. A
+   * condition may be the shorthand `{"Field":"value"}`.
+   */
   private validateFilter(gridObject: string, node: FilterNode): void {
     let semiJoins = 0;
 
@@ -2039,7 +2238,7 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
         if (!resolved) throw new FilterError(`Field ${key} doesn't exist on ${objectName}`);
 
         const cond = body as FilterNode;
-        if (typeof cond !== 'object' || cond === null) continue; // shorthand {"Field":"value"}
+        if (typeof cond !== 'object' || cond === null) continue;
         if ('fieldPath' in cond) throw new FilterError(`fieldPath is not allowed in SOQL filters (${key})`);
 
         const operator = String(cond.operator);
@@ -2477,7 +2676,7 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
     for (const grid of grids) {
       lines.push(
         `| \`${grid.fullName}\` | ${this.escapeCell(grid.label)} | ${grid.objectApiName} | ${grid.columns.length} | ${
-          grid.userFilters?.length ?? 0
+          result.userFilters.filter((f) => f.gridName === grid.fullName).length
         } |`
       );
     }
@@ -2499,7 +2698,7 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
     lines.push('## Next steps');
     lines.push('');
     lines.push(
-      `1. Import: \`sf gmpkg usergrid import -o <org> --api-version <v> -d <migrated dir>\`. Child grids are imported before \`${parent.fullName}\`.`
+      `1. Import: \`sf gmpkg usergrid import -o <org> --api-version <v> -d <migrated dir> --include-user-filters --include-filter-links\`. Child grids are imported before \`${parent.fullName}\`, then the User Filters (userfilters/), then their Quick Filter Links (filterlinks/).`
     );
     lines.push(
       '2. Check columns, labels, colours, child grids and User Filters in the GridMate UI, and work through the items above.'

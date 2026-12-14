@@ -102,7 +102,8 @@ export const test = base.register('org', (command: OrgFlags, connection: unknown
   return {
     run(): void {
       defaults = [flags['target-org'].default, flags['api-version'].default];
-      flags['target-org'].default = (): Promise<unknown> => Promise.resolve({ getConnection: (): unknown => connection });
+      flags['target-org'].default = (): Promise<unknown> =>
+        Promise.resolve({ getConnection: (): unknown => connection });
       flags['api-version'].default = (): Promise<string> => Promise.resolve('59.0');
     },
     finally(): void {
@@ -161,11 +162,7 @@ export function schemaSpecFromFixture(
   const def = file.GBLite__Definition__c;
   const filters = [...(def.AdminFilters as JsonObject[]), ...file.userFilters.map((u) => u.filter)];
   const cmd = migrateCommand();
-  const model = cmd['parseDefinition'](
-    file.GBLite__Grid_Name__c,
-    def,
-    file.userFilters.map((u) => u.filter)
-  );
+  const model = cmd['parseDefinition'](file.GBLite__Grid_Name__c, def);
   const objects = new Map<string, Map<string, { type: string; values: Set<string> }>>();
 
   const add = (object: string, name: string, type?: string, value?: unknown): void => {

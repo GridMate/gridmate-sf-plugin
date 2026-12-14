@@ -8,11 +8,13 @@ import GridBuddyMigrate, {
   ConversionResult,
   ConvertedColorRule,
   FilterError,
+  FilterNode,
   GridBuddyExportFile,
   GridBuddyMigrateResult,
   ManualChartError,
   UserGridFile,
 } from '../../../../src/commands/gmpkg/gridbuddy/migrate';
+import { UserFilterFile } from '../../../../src/common/preferences';
 import {
   FakeConnection,
   fakeConnection,
@@ -35,6 +37,16 @@ function grid(result: ConversionResult, object: string): UserGridFile {
   const found = result.grids.find((g) => g.objectApiName === object);
   if (!found) throw new Error(`no ${object} grid`);
   return found;
+}
+
+/** The User Filters of one grid. */
+function userFiltersOf(result: ConversionResult, file: UserGridFile): UserFilterFile[] {
+  return result.userFilters.filter((u) => u.gridName === file.fullName && u.objectApiName === file.objectApiName);
+}
+
+/** Criteria of the grid's "Default filter" User Filter. */
+function defaultFilterOf(result: ConversionResult, file: UserGridFile): FilterNode | undefined {
+  return userFiltersOf(result, file).find((u) => u.name === 'Default filter')?.value as FilterNode | undefined;
 }
 
 describe('gmpkg gridbuddy migrate', () => {
@@ -142,10 +154,25 @@ describe('gmpkg gridbuddy migrate', () => {
         });
       });
 
+      it('$User.Name on a lookup to another object → $USER.Id too', () => {
+        expect(convert('AccountId', 'equals', '$User.Name')).to.deep.equal({
+          AccountId: { operator: '=', value: '$USER.Id' },
+        });
+      });
+
       it('text compared against a lookup stays on the lookup (the server moves it to the name field)', () => {
         expect(convert('PM__c', 'contains', 'Tucci')).to.deep.equal({ PM__c: { operator: 'like', value: 'Tucci' } });
         expect(convert('PM__c', 'equals', 'Ann Lee, Bo Chan')).to.deep.equal({
           or: [{ PM__c: { operator: '=', value: 'Ann Lee' } }, { PM__c: { operator: '=', value: 'Bo Chan' } }],
+        });
+      });
+
+      it('includes / excludes names on a lookup → in / not in on the name path', () => {
+        expect(convert('AccountId', 'includes', 'DHS ST, TSA')).to.deep.equal({
+          'Account.Name': { operator: 'in', value: "('DHS ST','TSA')" },
+        });
+        expect(convert('AccountId', 'excludes', 'TSA')).to.deep.equal({
+          'Account.Name': { operator: 'not in', value: "('TSA')" },
         });
       });
 
@@ -171,6 +198,20 @@ describe('gmpkg gridbuddy migrate', () => {
         expect(convert('LastSeen__c', 'greater or equal', '2024-08-31')).to.deep.equal({
           LastSeen__c: { operator: '>=', value: '2024-08-31T00:00:00.000Z' },
         });
+      });
+
+      it('keeps Salesforce relative date literals on date and datetime fields', () => {
+        expect(convert('LastSeen__c', 'equals', 'THIS_FISCAL_YEAR')).to.deep.equal({
+          LastSeen__c: { operator: '=', value: 'THIS_FISCAL_YEAR' },
+        });
+        expect(convert('Birthdate', 'greater or equal', 'last_n_days:30')).to.deep.equal({
+          Birthdate: { operator: '>=', value: 'LAST_N_DAYS:30' },
+        });
+        expect(convert('Birthdate', 'equals', 'N_FISCAL_YEARS_AGO:2')).to.deep.equal({
+          Birthdate: { operator: '=', value: 'N_FISCAL_YEARS_AGO:2' },
+        });
+        expect(() => convert('Birthdate', 'equals', 'LAST_N_DAYS')).to.throw('is not a valid date');
+        expect(() => convert('Birthdate', 'equals', 'THIS_DECADE')).to.throw('is not a valid date');
       });
 
       it('$Date.today()-N → N_DAYS_AGO:N', () => {
@@ -404,7 +445,7 @@ describe('gmpkg gridbuddy migrate', () => {
     let cmd: GridBuddyMigrate;
     const columns = ['Name', 'StageName', 'Amount', 'IsWon', 'OwnerId', 'Account.Name', 'CloseDate'];
 
-    // Parent fields → grid "parent"; `Task:<Field>:WhatId` → grid "task".
+    /** Parent fields → grid "parent"; `Task:<Field>:WhatId` → grid "task". */
     const resolve: ColumnResolver = (ref) => {
       if (ref.object === 'Task') return { gridKey: 'task', gridObject: 'Task', column: ref.field };
       const column = ref.link === 'unrelated' ? `Account.${ref.field}` : ref.field;
@@ -656,7 +697,7 @@ describe('gmpkg gridbuddy migrate', () => {
     describe('definition parsing', () => {
       it('numbers levels from filters first, then by column order', () => {
         const file = loadFixture('participating-student-assignment');
-        const model = migrateCommand()['parseDefinition'](file.GBLite__Grid_Name__c, file.GBLite__Definition__c, []);
+        const model = migrateCommand()['parseDefinition'](file.GBLite__Grid_Name__c, file.GBLite__Definition__c);
         expect(model.levels.map((l) => [l.index, l.key, l.kind])).to.deep.equal([
           [1, 'Summer_Program__c', 'parent'],
           [2, 'CoFo_SIS__Document__c:Summer_Program_Participation__c', 'child'],
@@ -689,8 +730,12 @@ describe('gmpkg gridbuddy migrate', () => {
         expect(parent.owner).to.deep.equal({ Id: '005000000000028AAA', username: 'grid.owner@example.com' });
       });
 
+      /**
+       * crudSettings.Contact has Is_Editable = false and Is_Createable = false; Task inherits the grid (editable).
+       * Compact_View and Edit_By_Default are on, but grids are always comfy and the parent isn't editable (read mode).
+       * Mass Create gives inline create except on Contact, never Mass Clone; a Task created in the tab gets the Contact.
+       */
       it('maps the grid settings (§4.1), with per-object crudSettings overrides', () => {
-        // crudSettings.Contact: Is_Editable = false, Is_Createable = false; Task inherits the grid (editable).
         expect(parent).to.include({
           inlineUpdate: 'Disable',
           modalUpdate: 'Disable',
@@ -701,13 +746,18 @@ describe('gmpkg gridbuddy migrate', () => {
           enalbleImport: 'Disable',
           enableUserFilter: 'Enable',
           gridExplorer: 'Enable',
-          denstity: 'compact',
+          denstity: 'comfy',
           pageSize: 100,
           showRecordDetails: true,
-          relatedLayout: 'Accordion',
+          relatedLayout: 'Tabs',
         });
-        expect(parent.defaultMode).to.equal(undefined); // Edit_By_Default, but the parent is not editable
+        expect(parent.defaultMode).to.equal('read');
         expect(task).to.include({ inlineUpdate: 'Enable', modalCreate: 'Enable', defaultMode: 'edit' });
+        expect(task.inlineCreate).to.equal('Enable');
+        expect(parent.inlineCreate).to.equal('Disable');
+        expect([parent.massClone, task.massClone]).to.deep.equal(['Inherited', 'Inherited']);
+        expect(task.defaultValues).to.deep.equal({ WhoId: '$recordId' });
+        expect(parent.defaultValues).to.equal(undefined);
       });
 
       it('splits columns by level and writes read-only lookups under both names (§5.5)', () => {
@@ -719,28 +769,34 @@ describe('gmpkg gridbuddy migrate', () => {
         expect(parent.columnStyle).to.deep.equal({ gm__header: 'width:120px;' }); // eslint-disable-line camelcase
       });
 
-      it('puts the Default filter criteria, sort and grouping on the grids', () => {
-        expect(parent.filter).to.deep.equal({
-          type: 'Advanced',
-          value: {
-            and: [
-              {
-                CoFo_SIS__Type__c: {
-                  operator: 'in',
-                  value:
-                    "('Interviewed Sophomore','High School Sophomore','High School Junior','High School Senior','Applicant')",
-                },
+      /** The grid's own filter stays empty: GridMate would apply it underneath every User Filter. */
+      it('turns the Default filter into a linked User Filter, and puts its sort and grouping on the grids', () => {
+        expect(parent.filter).to.deep.equal({ type: 'Advanced', value: { and: [] } });
+        expect(task.filter).to.deep.equal({ type: 'Advanced', value: { and: [] } });
+
+        expect(userFiltersOf(result, parent)[0]).to.deep.include({
+          name: 'Default filter',
+          gridName: parent.fullName,
+          description: 'GridBuddy Default filter (the view the grid opened on)',
+        });
+        expect(defaultFilterOf(result, parent)).to.deep.equal({
+          and: [
+            {
+              CoFo_SIS__Type__c: {
+                operator: 'in',
+                value:
+                  "('Interviewed Sophomore','High School Sophomore','High School Junior','High School Senior','Applicant')",
               },
-              { CoFo_SIS__Status__c: { operator: '!=', value: 'Inactive' } },
-              { OwnerId: { operator: '=', value: '$USER.Id' } },
-            ],
-          },
+            },
+            { CoFo_SIS__Status__c: { operator: '!=', value: 'Inactive' } },
+            { OwnerId: { operator: '=', value: '$USER.Id' } },
+          ],
         });
         expect(parent.sort).to.deep.equal([{ fieldApiName: 'Name', order: 'asc' }]);
         expect(parent.groupBy).to.deep.equal(['CoFo_SIS__Type__c']);
         expect(parent.multiLevelGrouping).to.equal(undefined);
 
-        expect(task.filter.value).to.deep.equal({
+        expect(defaultFilterOf(result, task)).to.deep.equal({
           and: [{ ActivityDate: { operator: '>=', value: 'N_DAYS_AGO:30' } }],
         });
         expect(task.sort).to.deep.equal([{ fieldApiName: 'ActivityDate', order: 'desc' }]);
@@ -756,19 +812,27 @@ describe('gmpkg gridbuddy migrate', () => {
             attributes: {
               userGridApiName: 'GB_HS_Activities_by_Contact_Task',
               adminFilter: '{"WhoId":{"operator":"=","value":"$recordId"}}',
-              density: 'compact',
+              density: 'comfy',
             },
           },
         ]);
       });
 
-      it('turns other admin filters and saved filters into User Filters, criteria only', () => {
-        const names = parent.userFilters?.map((u) => u.name) ?? [];
-        expect(names).to.include.members(['All Seniors', 'Completed', 'Open', 'My HS Activities by Contact']);
-        expect(names).to.not.include('Default filter');
+      it('turns the admin filters into User Filters with a Filter Link, criteria only', () => {
+        expect(parent.enableFilterLink).to.equal('Enable');
+        const names = userFiltersOf(result, parent).map((u) => u.name);
+        expect(names).to.have.members([
+          'Default filter',
+          'All Seniors',
+          'All Sophomores',
+          'Completed',
+          'Open',
+          'All Juniors',
+          'All Students',
+        ]);
 
-        const open = parent.userFilters?.find((u) => u.name === 'Open');
-        expect(open?.filter).to.deep.equal({
+        const open = userFiltersOf(result, parent).find((u) => u.name === 'Open');
+        expect(open?.value).to.deep.equal({
           and: [
             {
               CoFo_SIS__Type__c: {
@@ -785,31 +849,50 @@ describe('gmpkg gridbuddy migrate', () => {
             { OwnerId: { operator: '=', value: '$USER.Id' } },
           ],
         });
-        expect(JSON.stringify(parent.userFilters)).to.not.match(/Order_By|sort|groupBy/i);
+        expect(JSON.stringify(userFiltersOf(result, parent))).to.not.match(/Order_By|sort|groupBy/i);
       });
 
-      it('puts child-level criteria in a User Filter of the child grid, under the same name', () => {
-        expect(task.userFilters?.find((u) => u.name === 'Open')?.filter).to.deep.equal({
-          and: [{ Status: { operator: '!=', value: 'Completed' } }],
-        });
-        for (const name of task.userFilters?.map((u) => u.name) ?? []) {
-          expect(parent.userFilters?.map((u) => u.name)).to.include(name);
+      /** GridMate names a link after its User Filter, and finds the User Filter by key on import. */
+      it('gives each User Filter a Quick Filter Link on its grid', () => {
+        expect(result.filterLinks).to.have.length(result.userFilters.length);
+        for (const filter of result.userFilters) {
+          expect(result.filterLinks).to.deep.include({
+            name: filter.name,
+            objectApiName: filter.objectApiName,
+            gridName: filter.gridName,
+            value: null,
+            userFilter: {
+              name: filter.name,
+              objectApiName: filter.objectApiName,
+              gridName: filter.gridName,
+              value: filter.value,
+            },
+          });
         }
       });
 
-      it('keeps one copy of identical filters and suffixes same-name filters with the owner', () => {
-        const names = parent.userFilters?.map((u) => u.name) ?? [];
-        expect(new Set(names).size).to.equal(names.length);
-        expect(names.filter((n) => n.startsWith('My HS Activities by Contact'))).to.deep.equal([
-          'My HS Activities by Contact',
-          'My HS Activities by Contact (User C)',
-          'My HS Activities by Contact (User D)',
-          'My HS Activities by Contact (User E)',
-          'My HS Activities by Contact (User F)',
-          'My HS Activities by Contact (User G)',
-          // Same parent criteria as another copy, but different child criteria: kept.
-          'My HS Activities by Contact (User H)',
-        ]);
+      it('keeps User Filters out of the grid files', () => {
+        expect(result.grids.every((g) => !('userFilters' in g))).to.equal(true);
+      });
+
+      it('puts child-level criteria in a User Filter of the child grid, under the same name', () => {
+        expect(userFiltersOf(result, task).find((u) => u.name === 'Open')?.value).to.deep.equal({
+          and: [{ Status: { operator: '!=', value: 'Completed' } }],
+        });
+        for (const name of userFiltersOf(result, task).map((u) => u.name)) {
+          expect(userFiltersOf(result, parent).map((u) => u.name)).to.include(name);
+        }
+      });
+
+      it("doesn't migrate users' personal saved filters, and reports them", () => {
+        const all = result.userFilters;
+        expect(all.map((u) => u.name)).to.not.include.members(['My HS Activities by Contact', 'My All Seniors']);
+        expect(JSON.stringify(all)).to.not.match(/saved by/);
+        expect(
+          result.issues.some(
+            (i) => i.kind === 'skipped' && i.message.startsWith('19 personal saved filter(s) not migrated')
+          )
+        ).to.equal(true);
       });
 
       it('converts colour rules onto the child grid', () => {
@@ -836,13 +919,23 @@ describe('gmpkg gridbuddy migrate', () => {
         expect(report).to.contain('quick filters');
         expect(report).to.contain('page placement is manual');
       });
+
+      it('turns on Interactive Filters on the grids with GridBuddy quick filters', () => {
+        expect([parent.interactiveFilters, task.interactiveFilters]).to.deep.equal(['Enable', 'Enable']);
+        expect(issuesOf(result, 'warning').map((i) => i.message)).to.include(
+          'GridBuddy quick filters on Name, OwnerId, College_Access_Advisor__c: Interactive Filters turned on ' +
+            '(GridMate has no field list)'
+        );
+      });
     });
 
     describe('Update Contact Owner: unrelated Account joined on AccountId', () => {
       let parent: UserGridFile;
+      let result: ConversionResult;
 
       before(async () => {
-        parent = (await convertFixture(loadFixture('update-contact-owner'))).grids[0];
+        result = await convertFixture(loadFixture('update-contact-owner'));
+        parent = result.grids[0];
       });
 
       it('turns unrelated columns into parent paths and Account:Id into the lookup', () => {
@@ -870,7 +963,7 @@ describe('gmpkg gridbuddy migrate', () => {
       });
 
       it('filters parents by the unrelated object (Filter_Parent_By_Unrelated)', () => {
-        expect(parent.filter.value.and).to.deep.include({
+        expect(defaultFilterOf(result, parent)?.and).to.deep.include({
           'Account.RecordTypeId': { operator: '=', value: 'Sample Name 11' },
         });
       });
@@ -882,12 +975,92 @@ describe('gmpkg gridbuddy migrate', () => {
       });
     });
 
+    describe('row-details fields (dcf)', () => {
+      let parent: UserGridFile;
+      let task: UserGridFile;
+      let result: ConversionResult;
+
+      /** Marks some Contact and Task fields as row details; Contact.OwnerId is also read-only in fieldProperties. */
+      before(async () => {
+        const file = loadFixture('hs-activities-by-contact');
+        const def = file.GBLite__Definition__c;
+        const admin = JSON.parse(String(def.adminFieldProperties)) as { [key: string]: object };
+        admin['Contact:Email'] = { dcf: true, lbl: 'Personal Email' };
+        admin['Contact:MobilePhone'] = { dcf: true };
+        admin['Contact:OwnerId'] = { ...admin['Contact:OwnerId'], dcf: true };
+        admin['Task:Description'] = { dcf: true };
+        def.adminFieldProperties = JSON.stringify(admin);
+
+        result = await convertFixture(file);
+        parent = result.grids[0];
+        task = grid(result, 'Task');
+      });
+
+      it('keeps them out of the columns', () => {
+        expect(parent.columns).to.not.include.members(['Email', 'MobilePhone', 'OwnerId']);
+        expect(parent.columns).to.include('HomePhone');
+        expect(task.columns).to.not.include('Description');
+      });
+
+      /** The layout keeps GridBuddy's column order: MobilePhone (Field_6), Email (Field_7), OwnerId (Field_9). */
+      it('shows them in an inline layout, first in the related list, with Show Record Details off', () => {
+        const [details, tasks] = parent.related;
+        expect(details).to.deep.include({
+          type: 'Custom Component',
+          key: 'gbRowDetails',
+          name: 'GridBuddy_Row_Details',
+          label: 'Details',
+          component: 'gmpkg:RecordLayoutLWCComponent',
+        });
+        expect(tasks.type).to.equal('GM - User Grid');
+        expect(parent.showRecordDetails).to.equal(false);
+        expect(parent.relatedLayout).to.equal('Tabs');
+
+        const attributes = details.attributes as { recordLayout: string; targetId: string; density: string };
+        expect(attributes.targetId).to.equal('$recordId');
+        expect(attributes.density).to.equal('comfy');
+        expect(JSON.parse(attributes.recordLayout)).to.deep.equal({
+          sections: [
+            {
+              name: 'details',
+              label: 'Details',
+              active: true,
+              cols: 2,
+              rows: [
+                [{ apiName: 'MobilePhone' }, { apiName: 'Email', label: 'Personal Email' }],
+                [{ apiName: 'OwnerId', readOnly: { Id: { operator: '!=', value: null } } }],
+              ],
+            },
+          ],
+        });
+      });
+
+      it('does the same on a child grid', () => {
+        expect(task.related).to.have.length(1);
+        expect(task.relatedLayout).to.equal('Tabs');
+        const attributes = task.related[0].attributes as { recordLayout: string };
+        expect(
+          (JSON.parse(attributes.recordLayout) as { sections: Array<{ rows: unknown }> }).sections[0].rows
+        ).to.deep.equal([[{ apiName: 'Description' }]]);
+      });
+
+      it('reports them', () => {
+        const warnings = issuesOf(result, 'warning').map((i) => i.message);
+        expect(warnings).to.include(
+          'Row details: MobilePhone, Email, OwnerId shown in a "Details" layout, not as columns; ' +
+            "Show Record Details turned off so they don't show twice"
+        );
+      });
+    });
+
     describe('Managing Courses: parents filtered by their children', () => {
+      /** Summer_Program__c is a lookup, so it sorts on the related record's name. */
       it('writes a cross filter on the parent and the criteria on the child', async () => {
         const result = await convertFixture(loadFixture('managing-courses'));
         const [parent, child] = result.grids;
 
-        expect(parent.filter.value).to.deep.equal({
+        expect(parent.filter.value).to.deep.equal({ and: [] });
+        expect(defaultFilterOf(result, parent)).to.deep.equal({
           and: [
             {
               'with Course_Years': {
@@ -900,9 +1073,11 @@ describe('gmpkg gridbuddy migrate', () => {
           ],
         });
         expect(child.fullName).to.equal('GB_Managing_Courses_Course_Year');
-        expect(child.filter.value).to.deep.equal({ and: [{ Name: { operator: 'like', value: 'Sample Name 23' } }] });
+        expect(defaultFilterOf(result, child)).to.deep.equal({
+          and: [{ Name: { operator: 'like', value: 'Sample Name 23' } }],
+        });
         expect(parent.sort).to.deep.equal([
-          { fieldApiName: 'Summer_Program__c', order: 'asc' },
+          { fieldApiName: 'Summer_Program__r.Name', order: 'asc' },
           { fieldApiName: 'Name', order: 'asc' },
         ]);
       });
@@ -924,18 +1099,22 @@ describe('gmpkg gridbuddy migrate', () => {
         ]);
       });
 
-      it('migrates a concatenated child as a read-only grid', () => {
+      it('migrates a concatenated child as a child grid with the grid settings', () => {
         const doc = grid(result, 'CoFo_SIS__Document__c');
         expect(doc).to.include({
-          inlineUpdate: 'Disable',
-          modalUpdate: 'Disable',
-          inlineCreate: 'Disable',
-          modalCreate: 'Disable',
+          inlineUpdate: 'Enable',
+          modalUpdate: 'Enable',
+          inlineCreate: 'Enable',
+          modalCreate: 'Enable',
           inlineDelete: 'Disable',
           massDelete: 'Disable',
-          massUpdate: 'Disable',
-          massClone: 'Disable',
+          massUpdate: 'Enable',
+          massClone: 'Inherited',
         });
+        expect(doc.defaultValues).to.deep.equal({ Summer_Program_Participation__c: '$recordId' });
+        expect(issuesOf(result, 'warning').map((i) => i.message)).to.include(
+          'Shown as a concatenated column of the parent row in GridBuddy: migrated as a child grid'
+        );
         expect(doc.label).to.equal('2 Participating Student Assignment - Related (CoFo_SIS__Document__cs)');
       });
 
@@ -949,6 +1128,7 @@ describe('gmpkg gridbuddy migrate', () => {
     });
 
     describe('checks against the target org (§7.2)', () => {
+      /** The colour rule on the dropped column is left out too. */
       it("drops fields that don't exist and reports them", async () => {
         const file = loadFixture('managing-courses');
         const spec = schemaSpecFromFixture(file);
@@ -961,10 +1141,10 @@ describe('gmpkg gridbuddy migrate', () => {
         expect(issuesOf(result, 'dropped-field').map((i) => i.message)).to.deep.equal([
           "Summer_Program_Course__c.Physical_Rigor__c doesn't exist (GridBuddy column Summer_Program_Course__c:Physical_Rigor__c)",
         ]);
-        // The colour rule on that column is left out too.
         expect(issuesOf(result, 'skipped').some((i) => i.message.includes('Physical Rigor Blank'))).to.equal(true);
       });
 
+      /** The Default filter uses "!= Inactive", so it's left out with the other filters on that value. */
       it('leaves out a filter that uses an inactive picklist value', async () => {
         const file = loadFixture('hs-activities-by-contact');
         const result = await convertFixture(file, {
@@ -978,11 +1158,12 @@ describe('gmpkg gridbuddy migrate', () => {
         });
 
         const parent = result.grids[0];
-        // Default filter uses "!= Inactive": left out, so the grid keeps an empty filter.
-        expect(parent.filter.value).to.deep.equal({ and: [] });
-        expect(parent.userFilters?.map((u) => u.name)).to.not.include('All Seniors');
+        const names = userFiltersOf(result, parent).map((u) => u.name);
+        expect(names).to.not.include.members(['Default filter', 'All Seniors']);
         const skipped = issuesOf(result, 'skipped').map((i) => i.message);
-        expect(skipped.some((m) => m.startsWith('"Default filter" criteria left out'))).to.equal(true);
+        expect(skipped.some((m) => m.startsWith('User Filter "Default filter" (admin filter) left out'))).to.equal(
+          true
+        );
         expect(skipped.some((m) => m.startsWith('User Filter "All Seniors" (admin filter) left out'))).to.equal(true);
       });
 
@@ -1014,7 +1195,10 @@ describe('gmpkg gridbuddy migrate', () => {
           ['GB_Managing_Courses_v60', 'Managing Courses v60'],
           ['GB_Managing_Courses_v60_Course_Year', 'Managing Courses v60 - Related'],
         ]);
-        expect(result.grids[0].related[0].attributes.userGridApiName).to.equal('GB_Managing_Courses_v60_Course_Year');
+        expect(result.grids[0].related[0]).to.have.nested.property(
+          'attributes.userGridApiName',
+          'GB_Managing_Courses_v60_Course_Year'
+        );
       });
     });
   });
@@ -1049,9 +1233,29 @@ describe('gmpkg gridbuddy migrate', () => {
           expect(JSON.parse(fs.readFileSync(file, 'utf8'))).to.deep.equal(expected.grids[i]);
         }
 
+        expect(result[0].userFilters).to.deep.equal(
+          expected.userFilters.map((f) =>
+            path.join(dir('out'), 'userfilters', f.objectApiName, String(f.gridName), `${f.name}.json`)
+          )
+        );
+        for (const [i, file] of result[0].userFilters.entries()) {
+          expect(JSON.parse(fs.readFileSync(file, 'utf8'))).to.deep.equal(expected.userFilters[i]);
+        }
+        expect(result[0].filterLinks).to.deep.equal(
+          expected.filterLinks.map((l) =>
+            path.join(dir('out'), 'filterlinks', l.objectApiName, l.gridName, `${l.name}.json`)
+          )
+        );
+        for (const [i, file] of result[0].filterLinks.entries()) {
+          expect(JSON.parse(fs.readFileSync(file, 'utf8'))).to.deep.equal(expected.filterLinks[i]);
+        }
+
         const report = fs.readFileSync(String(result[0].report), 'utf8');
         expect(report).to.contain('# GridBuddy migration report: Managing Courses');
-        expect(ctx.stdout).to.match(/^Managing Courses: 2 User Grid\(s\), \d+ User Filter\(s\);/);
+        expect(ctx.stdout).to.contain(
+          `Managing Courses: 2 User Grid(s), ${expected.userFilters.length} User Filter(s), ` +
+            `${expected.filterLinks.length} Filter Link(s);`
+        );
       });
 
     const input = dir('in');

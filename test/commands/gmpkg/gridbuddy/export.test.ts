@@ -31,6 +31,7 @@ describe('gmpkg gridbuddy export', () => {
   const twoGrids = (): ReturnType<typeof fakeOrg> =>
     fakeOrg([...settingsRecords(courses), ...settingsRecords(activities)]);
 
+  /** The fixture is an export file: rebuilding its org records and exporting them gives it back. */
   test
     .stdout()
     .stderr()
@@ -39,7 +40,6 @@ describe('gmpkg gridbuddy export', () => {
     .it('exports a grid by name, in the format migrate reads', (ctx) => {
       const file = path.join(dir('by-name'), 'Summer_Program_Course__c', 'Managing Courses.json');
       expect(filesOf(ctx)).to.deep.equal([file]);
-      // The fixture is an export file: rebuilding its org records and exporting them gives it back.
       expect(read(file)).to.deep.equal(courses);
       expect(ctx.stdout).to.equal(`Exported 1 GridBuddy grid(s) to ${dir('by-name')}\n`);
     });
@@ -49,18 +49,22 @@ describe('gmpkg gridbuddy export', () => {
       settingsRecords(loadFixture(f))
     )
   );
+  /** Definitions are read without a name filter; user records are then read for the grids found. */
   test
     .stdout()
     .stderr()
     .org(GridBuddyExport, everyGrid)
     .command(['gmpkg:gridbuddy:export', '--directory', dir('all')])
     .it('exports every grid when neither --name nor --query is given', (ctx) => {
-      expect(filesOf(ctx).map((f) => path.relative(dir('all'), f)).sort()).to.deep.equal([
+      expect(
+        filesOf(ctx)
+          .map((f) => path.relative(dir('all'), f))
+          .sort()
+      ).to.deep.equal([
         path.join('Contact', 'HS Activities by Contact.json'),
         path.join('Contact', 'Update Contact Owner.json'),
         path.join('Summer_Program_Course__c', 'Managing Courses.json'),
       ]);
-      // Definitions are read without a name filter; user records are then read for the grids found.
       expect(everyGrid.queries[0]).to.match(/GBLite__Default_Definition__c = true$/);
       expect(everyGrid.queries[1]).to.contain('GBLite__Default_Definition__c = false AND GBLite__Grid_Name__c IN (');
     });
@@ -82,44 +86,52 @@ describe('gmpkg gridbuddy export', () => {
     .stderr()
     .org(
       GridBuddyExport,
-      fakeOrg([...settingsRecords(courses), ...settingsRecords(activities)], undefined, { [soql]: [{ Id: courses.Id }] })
+      fakeOrg([...settingsRecords(courses), ...settingsRecords(activities)], undefined, {
+        [soql]: [{ Id: courses.Id }],
+      })
     )
     .command(['gmpkg:gridbuddy:export', '--query', soql, '--directory', dir('query')])
     .it('resolves --query to grid names', (ctx) => {
       expect(filesOf(ctx).map((f) => path.basename(f))).to.deep.equal(['Managing Courses.json']);
     });
 
-  describe('several definitions with the same grid name', () => {
+  describe('several default definitions with the same grid name', () => {
+    const second = 'a0g000000000999AAA';
+
     test
       .stdout()
       .stderr()
       .org(
         GridBuddyExport,
-        fakeOrg([...settingsRecords(courses), copyOf(courses, 'a0g000000000999AAA', 'GB-9999', { Grid_Version: 61 })])
+        fakeOrg([...settingsRecords(courses), copyOf(courses, second, 'GB-9999', { Grid_Version: 61 })])
       )
       .command(['gmpkg:gridbuddy:export', '--name', 'Managing Courses', '--directory', dir('versions')])
-      .it('writes one file each, suffixed with the grid version', (ctx) => {
-        expect(filesOf(ctx).map((f) => path.basename(f))).to.deep.equal([
-          'Managing Courses_v60.json',
-          'Managing Courses_v61.json',
-        ]);
-        const [first, second] = filesOf(ctx).map(read);
-        expect([first.versionSuffix, second.versionSuffix]).to.deep.equal(['v60', 'v61']);
-        expect([first.Id, second.Id]).to.deep.equal([courses.Id, 'a0g000000000999AAA']);
-        // Both versions get the users' saved filters.
-        expect(second.userFilters).to.deep.equal(courses.userFilters);
+      .it('exports only the highest version and reports the others', (ctx) => {
+        expect(filesOf(ctx).map((f) => path.basename(f))).to.deep.equal(['Managing Courses.json']);
+        const exported = read(filesOf(ctx)[0]);
+        expect(exported.Id).to.equal(second);
+        expect(exported.versionSuffix).to.equal(undefined);
+        expect(exported.userFilters).to.deep.equal(courses.userFilters);
+        expect(ctx.stderr).to.contain(
+          '"Managing Courses" has 2 default definitions. Exported GB-9999 (v61), the highest version; skipped GB-0565 (v60).'
+        );
       });
 
+    /** The query selects GB-0565, the lower version. */
     test
       .stdout()
       .stderr()
-      .org(GridBuddyExport, fakeOrg([...settingsRecords(courses), copyOf(courses, 'a0g000000000999AAA', 'GB-9999', {})]))
-      .command(['gmpkg:gridbuddy:export', '--name', 'Managing Courses', '--directory', dir('same-version')])
-      .it('uses the record Name when the versions are the same', (ctx) => {
-        expect(filesOf(ctx).map((f) => path.basename(f))).to.deep.equal([
-          'Managing Courses_GB-0565.json',
-          'Managing Courses_GB-9999.json',
-        ]);
+      .org(
+        GridBuddyExport,
+        fakeOrg([...settingsRecords(courses), copyOf(courses, second, 'GB-9999', { Grid_Version: 61 })], undefined, {
+          [soql]: [{ Id: courses.Id }],
+        })
+      )
+      .command(['gmpkg:gridbuddy:export', '--query', soql, '--directory', dir('picked')])
+      .it('exports the definition selected by --query', (ctx) => {
+        expect(filesOf(ctx)).to.have.length(1);
+        expect(read(filesOf(ctx)[0]).Id).to.equal(courses.Id);
+        expect(ctx.stderr).to.contain('Exported GB-0565 (v60), selected by --query; skipped GB-9999 (v61).');
       });
   });
 

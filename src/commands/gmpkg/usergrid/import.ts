@@ -19,6 +19,15 @@ import { SfCommand, Flags } from '@salesforce/sf-plugins-core';
 import { Connection, Messages } from '@salesforce/core';
 import { Record } from 'jsforce';
 
+import {
+  FILTER_LINKS_FOLDER,
+  importFilterLinks,
+  importUserFilters,
+  listJsonFiles,
+  PreferenceConnection,
+  USER_FILTERS_FOLDER,
+} from '../../../common/preferences';
+
 Messages.importMessagesDirectory(__dirname);
 const messages = Messages.loadMessages('gmpkg', 'gmpkg.usergrid.import');
 
@@ -118,18 +127,9 @@ export type InputRecord = {
   defaultMode: string;
   inlineDelete: string;
   visibleActions: number;
-  userFilters: InputUserFilter[];
 };
 
-export type InputUserFilter = {
-  name: string;
-  description?: string;
-  filter: unknown;
-};
-
-const USER_FILTER_OBJECT = 'gmpkg__xDataGrid_Preference__c';
-const USER_FILTER_TYPE = 'User Filter';
-const DML_CHUNK_SIZE = 200;
+const USER_GRID_OBJECT = 'gmpkg__xUser_Grid__c';
 
 export type OutputRelatedComponent = {
   key: string;
@@ -173,6 +173,18 @@ export default class UserGridImport extends SfCommand<boolean> {
       required: false,
     }),
 
+    'include-user-filters': Flags.boolean({
+      summary: messages.getMessage('flags.includeUserFilters.summary'),
+      default: false,
+      dependsOn: ['directory'],
+    }),
+
+    'include-filter-links': Flags.boolean({
+      summary: messages.getMessage('flags.includeFilterLinks.summary'),
+      default: false,
+      dependsOn: ['directory'],
+    }),
+
     'api-version': Flags.orgApiVersion({
       summary: messages.getMessage('flags.orgApiVersion.summary'),
       required: true,
@@ -182,6 +194,11 @@ export default class UserGridImport extends SfCommand<boolean> {
   private connection: Connection | undefined;
   private userGridCache: Record[] = [];
 
+  /**
+   * Imports the files in order: grids that list related grids go last, so their child grids exist and resolve to an Id.
+   * Then, with --include-user-filters and --include-filter-links, the User Filters and Quick Filter Links of the
+   * directory, in that order: a link needs its User Filter.
+   */
   public async run(): Promise<boolean> {
     const { flags } = await this.parse(UserGridImport);
 
@@ -189,7 +206,8 @@ export default class UserGridImport extends SfCommand<boolean> {
       this.error('Missing file or directory)');
     }
 
-    this.connection = flags['target-org'].getConnection(flags['api-version']);
+    // The flag's Connection comes from the copy of @salesforce/core inside sf-plugins-core.
+    this.connection = flags['target-org'].getConnection(flags['api-version']) as unknown as Connection;
     await this.buildCache();
 
     const fileList: string[] = [];
@@ -205,7 +223,8 @@ export default class UserGridImport extends SfCommand<boolean> {
           const fileStat = fs.statSync(filePath);
 
           if (fileStat.isDirectory()) {
-            getFiles(filePath);
+            // User Filter and Filter Link files are not grids.
+            if (file !== USER_FILTERS_FOLDER && file !== FILTER_LINKS_FOLDER) getFiles(filePath);
           } else if (!fileList.includes(filePath) && filePath.endsWith('.json')) {
             fileList.push(filePath);
           }
@@ -215,7 +234,6 @@ export default class UserGridImport extends SfCommand<boolean> {
       getFiles(flags.directory);
     }
 
-    // Grids that list related grids go last, so their child grids exist and resolve to an Id.
     const inputs = fileList
       .map((file) => ({ file, inputRec: JSON.parse(String(fs.readFileSync(file))) as InputRecord }))
       .sort((a, b) => Number(a.inputRec.related?.length > 0) - Number(b.inputRec.related?.length > 0));
@@ -292,20 +310,31 @@ export default class UserGridImport extends SfCommand<boolean> {
       if (!(await this.saveRecord(outputRec))) {
         this.error(`Unable to import ${file}`);
       }
-
-      if (inputRec.userFilters?.length > 0) {
-        await this.saveUserFilters(inputRec);
-      }
     }
 
     this.progress.finish();
+
+    const connection = this.connection as unknown as PreferenceConnection;
+    if (flags['include-user-filters']) {
+      const files = listJsonFiles(path.join(flags.directory, USER_FILTERS_FOLDER));
+      if (files.length === 0) this.warn(`No User Filter file in ${path.join(flags.directory, USER_FILTERS_FOLDER)}`);
+      else await importUserFilters(connection, files, this, flags.owner);
+    }
+    if (flags['include-filter-links']) {
+      const files = listJsonFiles(path.join(flags.directory, FILTER_LINKS_FOLDER));
+      if (files.length === 0) this.warn(`No Filter Link file in ${path.join(flags.directory, FILTER_LINKS_FOLDER)}`);
+      else await importFilterLinks(connection, files, this, flags.owner);
+    }
+
     return true;
   }
 
+  /**
+   * The owner by Username, from --owner or the file. Without one, the record is owned by the user running the import.
+   */
   private buildOwner(inputRec: InputRecord, owner: string): OutputOwnerProperty | undefined {
     const username = owner || inputRec.owner?.username;
 
-    // No owner: the record is owned by the user running the import.
     if (!username) return undefined;
 
     return {
@@ -440,6 +469,10 @@ export default class UserGridImport extends SfCommand<boolean> {
     return '';
   }
 
+  /**
+   * The related list with each child grid's developer name replaced by its Id. UserDataGridComponent also accepts a
+   * developer name, so it's kept, with a warning, when the grid isn't in the org yet.
+   */
   private buildRelated(inputRec: InputRecord): unknown {
     if (inputRec.related && inputRec.related.length > 0) {
       return JSON.stringify(
@@ -447,7 +480,6 @@ export default class UserGridImport extends SfCommand<boolean> {
           if (cmp.type === 'GM - User Grid') {
             const attributes = cmp.attributes as UserGridAttributes;
             if (attributes?.userGridApiName) {
-              // UserDataGridComponent also accepts a developer name, so keep it when the grid isn't in the org yet.
               attributes.userGridId = this.getUserGridId(attributes.userGridApiName) || attributes.userGridApiName;
               if (attributes.userGridId === attributes.userGridApiName) {
                 this.warn(
@@ -496,16 +528,19 @@ export default class UserGridImport extends SfCommand<boolean> {
     return '';
   }
 
+  /**
+   * Inserts or updates a User Grid. A new grid is added to the cache, so a parent imported later in this run resolves
+   * its Id.
+   */
   private async saveRecord(outputRec: Record): Promise<boolean> {
     try {
       if (this.connection) {
         if (!outputRec.Id) {
-          const result = await this.connection.insert('gmpkg__xUser_Grid__c', outputRec);
+          const result = await this.connection.insert(USER_GRID_OBJECT, outputRec);
           if (!result.success) throw new Error(JSON.stringify(result.errors));
-          // Keep the cache current so a parent imported later in this run resolves this grid's Id.
           this.userGridCache.push({ Id: result.id, gmpkg__Developer_Name__c: outputRec.gmpkg__Developer_Name__c });
         } else {
-          const result = await this.connection.update('gmpkg__xUser_Grid__c', outputRec as Record & { Id: string });
+          const result = await this.connection.update(USER_GRID_OBJECT, outputRec as Record & { Id: string });
           if (!result.success) throw new Error(JSON.stringify(result.errors));
         }
       }
@@ -513,65 +548,6 @@ export default class UserGridImport extends SfCommand<boolean> {
     } catch (err) {
       this.error(String(err));
     }
-  }
-
-  /**
-   * Upserts the grid's User Filters (gmpkg__xDataGrid_Preference__c), matched on Name + grid + object so that a
-   * re-run updates them instead of creating duplicates. They are owned by the user running the import.
-   */
-  private async saveUserFilters(inputRec: InputRecord): Promise<void> {
-    if (!this.connection) return;
-
-    const quote = (value: string): string => `'${value.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;
-    const existing = (
-      await this.connection.query(
-        `SELECT Id, Name FROM ${USER_FILTER_OBJECT} ` +
-          `WHERE gmpkg__xPeference_Type__c = ${quote(USER_FILTER_TYPE)} ` +
-          `AND gmpkg__xDataGrid_Name__c = ${quote(inputRec.fullName)} ` +
-          `AND gmpkg__xObject_Name__c = ${quote(inputRec.objectApiName)}`,
-        { autoFetch: true, maxFetch: 100_000 }
-      )
-    ).records;
-
-    const toInsert: Record[] = [];
-    const toUpdate: Array<Record & { Id: string }> = [];
-
-    for (const userFilter of inputRec.userFilters) {
-      const record: Record = {
-        Name: userFilter.name,
-        gmpkg__xPeference_Type__c: USER_FILTER_TYPE,
-        gmpkg__xDataGrid_Name__c: inputRec.fullName,
-        gmpkg__xObject_Name__c: inputRec.objectApiName,
-        gmpkg__xPreference_Value__c: JSON.stringify(userFilter.filter),
-        gmpkg__xPreference_Description__c: userFilter.description,
-      };
-
-      const match = existing.find((x) => x.Name === userFilter.name);
-      if (match?.Id) toUpdate.push({ ...record, Id: match.Id });
-      else toInsert.push(record);
-    }
-
-    const failures: string[] = [];
-    const collect = (chunk: Record[], results: Array<{ success: boolean; errors?: unknown }>): void => {
-      results.forEach((result, n) => {
-        if (!result.success) {
-          const errors = JSON.stringify(result.errors ?? []);
-          failures.push(`${String(chunk[n].Name)}: ${errors}`);
-        }
-      });
-    };
-
-    for (let i = 0; i < toInsert.length; i += DML_CHUNK_SIZE) {
-      const chunk = toInsert.slice(i, i + DML_CHUNK_SIZE);
-      collect(chunk, await this.connection.insert(USER_FILTER_OBJECT, chunk));
-    }
-    for (let i = 0; i < toUpdate.length; i += DML_CHUNK_SIZE) {
-      const chunk = toUpdate.slice(i, i + DML_CHUNK_SIZE);
-      collect(chunk, await this.connection.update(USER_FILTER_OBJECT, chunk));
-    }
-
-    this.info(`     ${toInsert.length} User Filter(s) created, ${toUpdate.length} updated for ${inputRec.fullName}`);
-    failures.forEach((f) => this.warn(`User Filter not saved: ${f}`));
   }
 
   private getUserGridId(userGridApiName: string): string {
@@ -589,7 +565,7 @@ export default class UserGridImport extends SfCommand<boolean> {
   private async buildCache(): Promise<boolean> {
     if (this.connection) {
       this.userGridCache = (
-        await this.connection.query('SELECT Id, Name, gmpkg__Developer_Name__c FROM gmpkg__xUser_Grid__c')
+        await this.connection.query(`SELECT Id, Name, gmpkg__Developer_Name__c FROM ${USER_GRID_OBJECT}`)
       ).records;
     }
 

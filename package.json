@@ -83,6 +83,12 @@
           },
           "gridbuddy": {
             "description": "Migrate GridBuddy grids to GM - User Grids"
+          },
+          "userfilter": {
+            "description": "Export and import GM - User Filters"
+          },
+          "filterlink": {
+            "description": "Export and import GM - Quick Filter Links"
           }
         }
       }
