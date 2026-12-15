@@ -9,14 +9,7 @@ import { SfCommand, Flags } from '@salesforce/sf-plugins-core';
 import { Messages } from '@salesforce/core';
 import { DescribeSObjectResult, Field } from 'jsforce';
 
-import {
-  FileNamer,
-  FilterLinkFile,
-  filterLinkPath,
-  UserFilterFile,
-  userFilterPath,
-  writeJson,
-} from '../../../common/preferences';
+import { UserFilterFile } from '../../../common/preferences';
 
 Messages.importMessagesDirectory(__dirname);
 const messages = Messages.loadMessages('gmpkg', 'gmpkg.gridbuddy.migrate');
@@ -208,7 +201,6 @@ export type UserGridFile = {
   /** Spelled as `usergrid import` expects it. */
   enalbleImport: Permission;
   enableUserFilter: Permission;
-  enableFilterLink?: Permission;
   gridExplorer: Permission;
   interactiveFilters?: Permission;
 };
@@ -227,15 +219,19 @@ export type IssueKind =
   /** Converted, but worth checking. */
   | 'warning';
 
-export type Issue = { kind: IssueKind; grid: string; message: string };
+/**
+ * `userfilter` marks an issue about the User Filters, reported by `gridbuddy migrate-userfilters`; the others are
+ * about the grids, reported by `gridbuddy migrate`.
+ */
+export type IssueTopic = 'grid' | 'userfilter';
+
+export type Issue = { kind: IssueKind; grid: string; message: string; topic?: IssueTopic };
 
 export type ConversionResult = {
   /** Parent first, then child grids. */
   grids: UserGridFile[];
   /** The grids' User Filters, as `userfilter import` reads them. Each grid's Default filter comes first. */
   userFilters: UserFilterFile[];
-  /** One Quick Filter Link per User Filter, as `filterlink import` reads them. */
-  filterLinks: FilterLinkFile[];
   issues: Issue[];
   source: { gridName: string; recordName: string; recordId: string; versionSuffix?: string };
 };
@@ -313,17 +309,22 @@ type Conversion = {
   plans: GridPlan[];
   targets: Map<number, LevelTarget>;
   userFilters: UserFilterFile[];
-  filterLinks: FilterLinkFile[];
   issues: Issue[];
 };
 
-type DescribeSource = { describe$(objectName: string): Promise<DescribeSObjectResult> };
+export type DescribeSource = { describe$(objectName: string): Promise<DescribeSObjectResult> };
+
+/** One GridBuddy export file, converted or not. */
+export type ConvertedFile = {
+  source: string;
+  input: GridBuddyExportFile;
+  result?: ConversionResult;
+  error?: string;
+};
 
 export type GridBuddyMigrateResult = Array<{
   source: string;
   grids: string[];
-  userFilters: string[];
-  filterLinks: string[];
   report?: string;
   error?: string;
 }>;
@@ -547,70 +548,174 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
   /** Describe results by lower-case object name; `null` for objects that don't exist. One cache for every file. */
   private readonly describeCache = new Map<string, DescribeSObjectResult | null>();
 
+  /**
+   * Writes the User Grid files and a report of each GridBuddy export file. The admin filters are migrated by
+   * `gridbuddy migrate-userfilters`.
+   */
   public async run(): Promise<GridBuddyMigrateResult> {
     const { flags } = await this.parse(GridBuddyMigrate);
 
     if (!fs.existsSync(flags.file)) this.error(`${flags.file} doesn't exist`);
 
-    this.connection = flags['target-org'].getConnection(flags['api-version']);
+    const connection = flags['target-org'].getConnection(flags['api-version']) as unknown as DescribeSource;
     const results: GridBuddyMigrateResult = [];
-    /** One namer for the run: two GridBuddy grids can give User Filters of the same name on the same grid. */
-    const namer = new FileNamer();
 
-    for (const source of this.listJsonFiles(flags.file)) {
-      const input = JSON.parse(fs.readFileSync(source, 'utf8')) as GridBuddyExportFile;
-
-      if (!input.GBLite__Definition__c?.Parent_Object_Name) {
-        this.warn(`${source} is not a GridBuddy export file; skipped`);
+    for (const { source, input, result, error } of await this.convertFiles(flags.file, connection, (m) =>
+      this.warn(m)
+    )) {
+      if (!result) {
+        results.push({ source, grids: [], error });
         continue;
       }
 
-      try {
-        const result = await this.convertGridBuddy(input);
-        const written: string[] = [];
-
-        for (const grid of result.grids) {
-          const file = path.join(flags.directory, grid.objectApiName, `${grid.fullName}.json`);
-          fs.mkdirSync(path.dirname(file), { recursive: true });
-          fs.writeFileSync(file, JSON.stringify(grid, null, 2));
-          written.push(file);
-        }
-
-        const userFilters = result.userFilters.map((f) => {
-          const file = userFilterPath(flags.directory, f, namer);
-          writeJson(file, f);
-          return file;
-        });
-        const filterLinks = result.filterLinks.map((l) => {
-          const file = filterLinkPath(flags.directory, l, namer);
-          writeJson(file, l);
-          return file;
-        });
-
-        const reportFile = path.join(flags.directory, `${result.grids[0].fullName}.report.md`);
-        fs.writeFileSync(reportFile, this.renderReport(result));
-
-        const count = (kind: IssueKind): number => result.issues.filter((i) => i.kind === kind).length;
-        this.log(
-          `${input.GBLite__Grid_Name__c}${input.versionSuffix ? ` ${input.versionSuffix}` : ''}: ` +
-            `${result.grids.length} User Grid(s), ` +
-            `${userFilters.length} User Filter(s), ${filterLinks.length} Filter Link(s); ` +
-            `${count('dropped-field')} dropped field(s), ${count('skipped')} left out, ${count(
-              'manual'
-            )} manual step(s). ` +
-            `Report: ${reportFile}`
-        );
-
-        results.push({ source, grids: written, userFilters, filterLinks, report: reportFile });
-      } catch (e) {
-        const message = e instanceof Error ? e.message : String(e);
-        this.warn(`${source}: ${message}`);
-        results.push({ source, grids: [], userFilters: [], filterLinks: [], error: message });
+      const written: string[] = [];
+      for (const grid of result.grids) {
+        const file = path.join(flags.directory, grid.objectApiName, `${grid.fullName}.json`);
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, JSON.stringify(grid, null, 2));
+        written.push(file);
       }
+
+      const reportFile = path.join(flags.directory, `${result.grids[0].fullName}.report.md`);
+      fs.writeFileSync(reportFile, this.renderReport(result, 'grid'));
+
+      const count = (kind: IssueKind): number => this.issuesOf(result, 'grid').filter((i) => i.kind === kind).length;
+      this.log(
+        `${this.sourceName(input)}: ${result.grids.length} User Grid(s); ` +
+          `${count('dropped-field')} dropped field(s), ${count('skipped')} left out, ${count(
+            'manual'
+          )} manual step(s). ` +
+          `Report: ${reportFile}`
+      );
+
+      results.push({ source, grids: written, report: reportFile });
     }
 
     if (results.length > 0 && results.every((r) => r.error)) this.error('No grid was migrated');
     return results;
+  }
+
+  /**
+   * Converts every GridBuddy export file of `target` (a file, or a directory read recursively), describing objects and
+   * fields with `connection`. Files that are not GridBuddy exports are skipped with a warning; a file that can't be
+   * converted is returned with its error, also warned about. `gridbuddy migrate-userfilters`
+   * converts with this, so it finds the same grids as `gridbuddy migrate`.
+   */
+  public async convertFiles(
+    target: string,
+    connection: DescribeSource,
+    warn: (message: string) => void
+  ): Promise<ConvertedFile[]> {
+    this.connection = connection;
+    const converted: ConvertedFile[] = [];
+
+    for (const source of this.listJsonFiles(target)) {
+      const input = JSON.parse(fs.readFileSync(source, 'utf8')) as GridBuddyExportFile;
+
+      if (!input.GBLite__Definition__c?.Parent_Object_Name) {
+        warn(`${source} is not a GridBuddy export file; skipped`);
+        continue;
+      }
+
+      try {
+        converted.push({ source, input, result: await this.convertGridBuddy(input) });
+      } catch (e) {
+        const message = e instanceof Error ? e.message : String(e);
+        warn(`${source}: ${message}`);
+        converted.push({ source, input, error: message });
+      }
+    }
+
+    return converted;
+  }
+
+  /** The grid name, and its version when several versions were exported. */
+  public sourceName(input: GridBuddyExportFile): string {
+    return `${input.GBLite__Grid_Name__c}${input.versionSuffix ? ` ${input.versionSuffix}` : ''}`;
+  }
+
+  /** The issues of one topic. */
+  public issuesOf(result: ConversionResult, topic: IssueTopic): Issue[] {
+    return result.issues.filter((i) => (i.topic ?? 'grid') === topic);
+  }
+
+  /**
+   * The report of one conversion: the grids and their issues (`gridbuddy migrate`), or the User Filters and theirs
+   * (`gridbuddy migrate-userfilters`).
+   */
+  public renderReport(result: ConversionResult, topic: IssueTopic): string {
+    const { source, grids } = result;
+    const parent = grids[0];
+    const issues = this.issuesOf(result, topic);
+    const name = `${source.gridName}${source.versionSuffix ? ` ${source.versionSuffix}` : ''}`;
+    const lines: string[] = [];
+
+    lines.push(`# GridBuddy ${topic === 'grid' ? 'migration' : 'User Filter migration'} report: ${name}`);
+    lines.push('');
+    lines.push(`Source: GridBuddy definition \`${source.recordName}\` (\`${source.recordId}\`).`);
+    lines.push('');
+
+    if (topic === 'grid') {
+      lines.push('## User Grids');
+      lines.push('');
+      lines.push('| Developer name | Label | Object | Columns |');
+      lines.push('| -------------- | ----- | ------ | ------- |');
+      for (const grid of grids) {
+        lines.push(
+          `| \`${grid.fullName}\` | ${this.escapeCell(grid.label)} | ${grid.objectApiName} | ${grid.columns.length} |`
+        );
+      }
+    } else {
+      lines.push('## User Filters');
+      lines.push('');
+      lines.push('| Grid | Object | User Filter | Description |');
+      lines.push('| ---- | ------ | ----------- | ----------- |');
+      for (const filter of result.userFilters) {
+        lines.push(
+          `| \`${String(filter.gridName)}\` | ${filter.objectApiName} | ${this.escapeCell(
+            filter.name
+          )} | ${this.escapeCell(filter.description ?? '')} |`
+        );
+      }
+      if (result.userFilters.length === 0) lines.push('| | | (none) | |');
+    }
+    lines.push('');
+
+    for (const section of REPORT_SECTIONS) {
+      const sectionIssues = issues.filter((i) => i.kind === section.kind);
+      if (sectionIssues.length === 0) continue;
+
+      lines.push(`## ${section.title} (${sectionIssues.length})`);
+      lines.push('');
+      lines.push(section.intro);
+      lines.push('');
+      lines.push('| Grid | Item |', '| ---- | ---- |');
+      lines.push(...sectionIssues.map((i) => `| ${this.escapeCell(i.grid)} | ${this.escapeCell(i.message)} |`));
+      lines.push('');
+    }
+
+    lines.push('## Next steps');
+    lines.push('');
+    if (topic === 'grid') {
+      lines.push(
+        `1. Import: \`sf gmpkg usergrid import -o <org> --api-version <v> -d <migrated dir>\`. Child grids are imported before \`${parent.fullName}\`.`
+      );
+      lines.push('2. Migrate the admin filters: `sf gmpkg gridbuddy migrate-userfilters`.');
+      lines.push(
+        '3. Check columns, labels, colours and child grids in the GridMate UI, and work through the items above.'
+      );
+      lines.push('4. Add the User Grid to Lightning pages: page placement is manual.');
+    } else {
+      lines.push(
+        '1. Import the grids first (`sf gmpkg usergrid import`), then the User Filters: `sf gmpkg userfilter import -o <org> --api-version <v> -d <migrated dir>`.'
+      );
+      lines.push(
+        '2. Check the User Filters in the GridMate UI, work through the items above, then retire the GridBuddy grid.'
+      );
+    }
+    lines.push('');
+
+    return lines.join('\n');
   }
 
   private listJsonFiles(target: string): string[] {
@@ -648,7 +753,6 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
       plans: [parent],
       targets: new Map([[1, { level: model.levels[0], grid: parent, prefix: '' }]]),
       userFilters: [],
-      filterLinks: [],
       issues: [],
     };
 
@@ -668,7 +772,6 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
     return {
       grids: ctx.plans.filter((p) => this.isEmitted(p)).map((p) => p.file),
       userFilters: ctx.userFilters,
-      filterLinks: ctx.filterLinks,
       issues: ctx.issues,
       source: {
         gridName: model.gridName,
@@ -679,9 +782,9 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
     };
   }
 
-  private addIssue(ctx: Conversion, kind: IssueKind, grid: string, message: string): void {
+  private addIssue(ctx: Conversion, kind: IssueKind, grid: string, message: string, topic?: IssueTopic): void {
     if (!ctx.issues.some((i) => i.kind === kind && i.grid === grid && i.message === message)) {
-      ctx.issues.push({ kind, grid, message });
+      ctx.issues.push({ kind, grid, message, ...(topic ? { topic } : {}) });
     }
   }
 
@@ -1194,8 +1297,8 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
    * GridMate does itself: on the lookup, SOQL sorts by record Id.
    *
    * Its criteria don't go on the grid: GridMate applies the grid's own filter (`Filter__c`) underneath every User Filter,
-   * so users could never see records outside it. The criteria become a User Filter with a Quick Filter Link instead
-   * (applyUserFilters), and the grid's own filter stays empty.
+   * so users could never see records outside it. The criteria become a User Filter instead (applyUserFilters), and
+   * the grid's own filter stays empty.
    */
   // eslint-disable-next-line complexity
   private applyDefaultFilter(ctx: Conversion): void {
@@ -1252,7 +1355,7 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
   }
 
   /**
-   * Admin filters, the Default filter first, become User Filters (criteria only), each with a Quick Filter Link.
+   * Admin filters, the Default filter first, become User Filters (criteria only).
    * Users' personal saved filters are not migrated: GridMate has no private User Filters, so every user would see and
    * could edit them.
    *
@@ -1276,7 +1379,8 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
         'skipped',
         ctx.parent.file.label,
         `${saved.length} personal saved filter(s) not migrated: GridMate User Filters are shared, so every user ` +
-          'would see them. Recreate the ones still needed as admin filters.'
+          'would see them. Recreate the ones still needed as admin filters.',
+        'userfilter'
       );
     }
 
@@ -1298,12 +1402,19 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
             ctx,
             'skipped',
             plan.file.label,
-            `User Filter "${candidate.name}" (admin filter) left out: ${outcome.error}`
+            `User Filter "${candidate.name}" (admin filter) left out: ${outcome.error}`,
+            'userfilter'
           );
           continue;
         }
         outcome.notes.forEach((n) =>
-          this.addIssue(ctx, 'warning', plan.file.label, `User Filter "${candidate.name}" (admin filter): ${n}`)
+          this.addIssue(
+            ctx,
+            'warning',
+            plan.file.label,
+            `User Filter "${candidate.name}" (admin filter): ${n}`,
+            'userfilter'
+          )
         );
         parts.set(gridKey, this.asFilterValue(outcome.node));
       }
@@ -1340,20 +1451,7 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
           value: entry.filter,
         };
         ctx.userFilters.push(userFilter);
-        ctx.filterLinks.push({
-          name: entry.name,
-          objectApiName: plan.file.objectApiName,
-          gridName: plan.file.fullName,
-          value: null,
-          userFilter: {
-            name: userFilter.name,
-            objectApiName: userFilter.objectApiName,
-            gridName: userFilter.gridName,
-            value: userFilter.value,
-          },
-        });
       }
-      plan.file.enableFilterLink = 'Enable';
       if (plan.file.enableUserFilter !== 'Enable') {
         plan.file.enableUserFilter = 'Enable';
         this.addIssue(
@@ -1368,7 +1466,8 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
           ctx,
           'warning',
           plan.file.label,
-          `${entries.length} User Filters: only the first ${USER_FILTER_LIST_LIMIT}, by name, appear in the list; users can search for the others`
+          `${entries.length} User Filters: only the first ${USER_FILTER_LIST_LIMIT}, by name, appear in the list; users can search for the others`,
+          'userfilter'
         );
       }
     }
@@ -2656,57 +2755,5 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
 
   private escapeCell(text: string): string {
     return text.replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
-  }
-
-  private renderReport(result: ConversionResult): string {
-    const { source, grids, issues } = result;
-    const parent = grids[0];
-    const lines: string[] = [];
-
-    lines.push(
-      `# GridBuddy migration report: ${source.gridName}${source.versionSuffix ? ` ${source.versionSuffix}` : ''}`
-    );
-    lines.push('');
-    lines.push(`Source: GridBuddy definition \`${source.recordName}\` (\`${source.recordId}\`).`);
-    lines.push('');
-    lines.push('## User Grids');
-    lines.push('');
-    lines.push('| Developer name | Label | Object | Columns | User Filters |');
-    lines.push('| -------------- | ----- | ------ | ------- | ------------ |');
-    for (const grid of grids) {
-      lines.push(
-        `| \`${grid.fullName}\` | ${this.escapeCell(grid.label)} | ${grid.objectApiName} | ${grid.columns.length} | ${
-          result.userFilters.filter((f) => f.gridName === grid.fullName).length
-        } |`
-      );
-    }
-    lines.push('');
-
-    for (const section of REPORT_SECTIONS) {
-      const sectionIssues = issues.filter((i) => i.kind === section.kind);
-      if (sectionIssues.length === 0) continue;
-
-      lines.push(`## ${section.title} (${sectionIssues.length})`);
-      lines.push('');
-      lines.push(section.intro);
-      lines.push('');
-      lines.push('| Grid | Item |', '| ---- | ---- |');
-      lines.push(...sectionIssues.map((i) => `| ${this.escapeCell(i.grid)} | ${this.escapeCell(i.message)} |`));
-      lines.push('');
-    }
-
-    lines.push('## Next steps');
-    lines.push('');
-    lines.push(
-      `1. Import: \`sf gmpkg usergrid import -o <org> --api-version <v> -d <migrated dir> --include-user-filters --include-filter-links\`. Child grids are imported before \`${parent.fullName}\`, then the User Filters (userfilters/), then their Quick Filter Links (filterlinks/).`
-    );
-    lines.push(
-      '2. Check columns, labels, colours, child grids and User Filters in the GridMate UI, and work through the items above.'
-    );
-    lines.push('3. Add the User Grid to Lightning pages: page placement is manual.');
-    lines.push('4. Share User Filters where needed (standard record sharing), then retire the GridBuddy grid.');
-    lines.push('');
-
-    return lines.join('\n');
   }
 }

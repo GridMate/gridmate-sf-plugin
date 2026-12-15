@@ -62,14 +62,7 @@ export type FilterLinkFile = {
 /** Which records an export reads. */
 export type Selection =
   /** The records a SOQL query on gmpkg__xDataGrid_Preference__c returns (only those of the exported type are kept). */
-  | { kind: 'query'; soql: string }
-  | { kind: 'object'; objectApiName: string }
-  | { kind: 'all' }
-  /**
-   * The records of these grids. With `withGlobal`, also the global User Filters of their objects, which GridMate
-   * shows on them.
-   */
-  | { kind: 'grids'; grids: Array<{ name: string; objectApiName: string }>; withGlobal?: boolean };
+  { kind: 'query'; soql: string } | { kind: 'object'; objectApiName: string } | { kind: 'all' };
 
 /** The part of a jsforce connection the preferences need. */
 export type PreferenceConnection = {
@@ -256,16 +249,6 @@ async function queryPreferences(
   if (selection.kind === 'query') {
     const ids = [...new Set((await queryAll(conn, selection.soql)).map((r) => String(r.Id)))];
     chunks(ids, IN_CHUNK_SIZE).forEach((c) => conditions.push(` AND Id IN ${inList(c)}`));
-  }
-  if (selection.kind === 'grids') {
-    const names = [...new Set(selection.grids.map((g) => g.name))];
-    chunks(names, IN_CHUNK_SIZE).forEach((c) => conditions.push(` AND gmpkg__xDataGrid_Name__c IN ${inList(c)}`));
-    if (selection.withGlobal) {
-      const objects = [...new Set(selection.grids.map((g) => g.objectApiName))];
-      chunks(objects, IN_CHUNK_SIZE).forEach((c) =>
-        conditions.push(` AND gmpkg__xDataGrid_Name__c = null AND gmpkg__xObject_Name__c IN ${inList(c)}`)
-      );
-    }
   }
 
   const byId = new Map<string, Record>();

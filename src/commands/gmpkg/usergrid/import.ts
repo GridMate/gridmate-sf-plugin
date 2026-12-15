@@ -19,14 +19,7 @@ import { SfCommand, Flags } from '@salesforce/sf-plugins-core';
 import { Connection, Messages } from '@salesforce/core';
 import { Record } from 'jsforce';
 
-import {
-  FILTER_LINKS_FOLDER,
-  importFilterLinks,
-  importUserFilters,
-  listJsonFiles,
-  PreferenceConnection,
-  USER_FILTERS_FOLDER,
-} from '../../../common/preferences';
+import { FILTER_LINKS_FOLDER, USER_FILTERS_FOLDER } from '../../../common/preferences';
 
 Messages.importMessagesDirectory(__dirname);
 const messages = Messages.loadMessages('gmpkg', 'gmpkg.usergrid.import');
@@ -173,18 +166,6 @@ export default class UserGridImport extends SfCommand<boolean> {
       required: false,
     }),
 
-    'include-user-filters': Flags.boolean({
-      summary: messages.getMessage('flags.includeUserFilters.summary'),
-      default: false,
-      dependsOn: ['directory'],
-    }),
-
-    'include-filter-links': Flags.boolean({
-      summary: messages.getMessage('flags.includeFilterLinks.summary'),
-      default: false,
-      dependsOn: ['directory'],
-    }),
-
     'api-version': Flags.orgApiVersion({
       summary: messages.getMessage('flags.orgApiVersion.summary'),
       required: true,
@@ -196,8 +177,6 @@ export default class UserGridImport extends SfCommand<boolean> {
 
   /**
    * Imports the files in order: grids that list related grids go last, so their child grids exist and resolve to an Id.
-   * Then, with --include-user-filters and --include-filter-links, the User Filters and Quick Filter Links of the
-   * directory, in that order: a link needs its User Filter.
    */
   public async run(): Promise<boolean> {
     const { flags } = await this.parse(UserGridImport);
@@ -313,18 +292,6 @@ export default class UserGridImport extends SfCommand<boolean> {
     }
 
     this.progress.finish();
-
-    const connection = this.connection as unknown as PreferenceConnection;
-    if (flags['include-user-filters']) {
-      const files = listJsonFiles(path.join(flags.directory, USER_FILTERS_FOLDER));
-      if (files.length === 0) this.warn(`No User Filter file in ${path.join(flags.directory, USER_FILTERS_FOLDER)}`);
-      else await importUserFilters(connection, files, this, flags.owner);
-    }
-    if (flags['include-filter-links']) {
-      const files = listJsonFiles(path.join(flags.directory, FILTER_LINKS_FOLDER));
-      if (files.length === 0) this.warn(`No Filter Link file in ${path.join(flags.directory, FILTER_LINKS_FOLDER)}`);
-      else await importFilterLinks(connection, files, this, flags.owner);
-    }
 
     return true;
   }

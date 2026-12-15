@@ -18,8 +18,6 @@ import { SfCommand, Flags } from '@salesforce/sf-plugins-core';
 import { Connection, Messages } from '@salesforce/core';
 import { Record } from 'jsforce';
 
-import { exportFilterLinks, exportUserFilters, PreferenceConnection } from '../../../common/preferences';
-
 Messages.importMessagesDirectory(__dirname);
 const messages = Messages.loadMessages('gmpkg', 'gmpkg.usergrid.export');
 
@@ -211,16 +209,6 @@ export default class UserGridExport extends SfCommand<boolean> {
       required: true,
     }),
 
-    'include-user-filters': Flags.boolean({
-      summary: messages.getMessage('flags.includeUserFilters.summary'),
-      default: false,
-    }),
-
-    'include-filter-links': Flags.boolean({
-      summary: messages.getMessage('flags.includeFilterLinks.summary'),
-      default: false,
-    }),
-
     'api-version': Flags.orgApiVersion({
       summary: messages.getMessage('flags.orgApiVersion.summary'),
       required: true,
@@ -342,35 +330,7 @@ export default class UserGridExport extends SfCommand<boolean> {
     });
 
     this.progress.finish();
-
-    await this.exportPreferences(records, flags);
     return true;
-  }
-
-  /**
-   * With --include-user-filters, the User Filters of the exported grids and the global ones of their objects (GridMate
-   * shows those on every grid of the object); with --include-filter-links, the grids' Quick Filter Links. Written as
-   * "sf gmpkg userfilter export" and "sf gmpkg filterlink export" write them.
-   */
-  private async exportPreferences(
-    records: Record[],
-    flags: { directory: string; 'include-user-filters': boolean; 'include-filter-links': boolean }
-  ): Promise<void> {
-    const grids = records.map((r) => ({
-      name: String(r.gmpkg__Developer_Name__c),
-      objectApiName: String(r.gmpkg__Object_Name__c),
-    }));
-    if (grids.length === 0) return;
-
-    const connection = this.connection as unknown as PreferenceConnection;
-    if (flags['include-user-filters']) {
-      const files = await exportUserFilters(connection, { kind: 'grids', grids, withGlobal: true }, flags.directory);
-      this.info(`Exported ${files.length} User Filter(s)`);
-    }
-    if (flags['include-filter-links']) {
-      const files = await exportFilterLinks(connection, { kind: 'grids', grids }, flags.directory, this);
-      this.info(`Exported ${files.length} Filter Link(s)`);
-    }
   }
 
   private buildReadOnlyFields(inputRec: Record): unknown {

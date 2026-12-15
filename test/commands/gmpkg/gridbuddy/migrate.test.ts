@@ -14,7 +14,8 @@ import GridBuddyMigrate, {
   ManualChartError,
   UserGridFile,
 } from '../../../../src/commands/gmpkg/gridbuddy/migrate';
-import { UserFilterFile } from '../../../../src/common/preferences';
+import GridBuddyMigrateUserFilters from '../../../../src/commands/gmpkg/gridbuddy/migrate-userfilters';
+import { listJsonFiles, UserFilterFile } from '../../../../src/common/preferences';
 import {
   FakeConnection,
   fakeConnection,
@@ -818,8 +819,8 @@ describe('gmpkg gridbuddy migrate', () => {
         ]);
       });
 
-      it('turns the admin filters into User Filters with a Filter Link, criteria only', () => {
-        expect(parent.enableFilterLink).to.equal('Enable');
+      it('turns the admin filters into User Filters, criteria only', () => {
+        expect(parent.enableUserFilter).to.equal('Enable');
         const names = userFiltersOf(result, parent).map((u) => u.name);
         expect(names).to.have.members([
           'Default filter',
@@ -850,25 +851,6 @@ describe('gmpkg gridbuddy migrate', () => {
           ],
         });
         expect(JSON.stringify(userFiltersOf(result, parent))).to.not.match(/Order_By|sort|groupBy/i);
-      });
-
-      /** GridMate names a link after its User Filter, and finds the User Filter by key on import. */
-      it('gives each User Filter a Quick Filter Link on its grid', () => {
-        expect(result.filterLinks).to.have.length(result.userFilters.length);
-        for (const filter of result.userFilters) {
-          expect(result.filterLinks).to.deep.include({
-            name: filter.name,
-            objectApiName: filter.objectApiName,
-            gridName: filter.gridName,
-            value: null,
-            userFilter: {
-              name: filter.name,
-              objectApiName: filter.objectApiName,
-              gridName: filter.gridName,
-              value: filter.value,
-            },
-          });
-        }
       });
 
       it('keeps User Filters out of the grid files', () => {
@@ -911,7 +893,7 @@ describe('gmpkg gridbuddy migrate', () => {
       });
 
       it('renders a report with the manual items', () => {
-        const report = migrateCommand()['renderReport'](result);
+        const report = migrateCommand().renderReport(result, 'grid');
         expect(report).to.contain('# GridBuddy migration report: HS Activities by Contact');
         expect(report).to.contain(
           '| `GB_HS_Activities_by_Contact_Task` | HS Activities by Contact - Related | Task | 14 |'
@@ -1233,29 +1215,48 @@ describe('gmpkg gridbuddy migrate', () => {
           expect(JSON.parse(fs.readFileSync(file, 'utf8'))).to.deep.equal(expected.grids[i]);
         }
 
-        expect(result[0].userFilters).to.deep.equal(
-          expected.userFilters.map((f) =>
-            path.join(dir('out'), 'userfilters', f.objectApiName, String(f.gridName), `${f.name}.json`)
-          )
-        );
-        for (const [i, file] of result[0].userFilters.entries()) {
-          expect(JSON.parse(fs.readFileSync(file, 'utf8'))).to.deep.equal(expected.userFilters[i]);
-        }
-        expect(result[0].filterLinks).to.deep.equal(
-          expected.filterLinks.map((l) =>
-            path.join(dir('out'), 'filterlinks', l.objectApiName, l.gridName, `${l.name}.json`)
-          )
-        );
-        for (const [i, file] of result[0].filterLinks.entries()) {
-          expect(JSON.parse(fs.readFileSync(file, 'utf8'))).to.deep.equal(expected.filterLinks[i]);
-        }
+        expect(fs.existsSync(path.join(dir('out'), 'userfilters'))).to.equal(false);
 
         const report = fs.readFileSync(String(result[0].report), 'utf8');
         expect(report).to.contain('# GridBuddy migration report: Managing Courses');
-        expect(ctx.stdout).to.contain(
-          `Managing Courses: 2 User Grid(s), ${expected.userFilters.length} User Filter(s), ` +
-            `${expected.filterLinks.length} Filter Link(s);`
+        expect(ctx.stdout).to.match(/^Managing Courses: 2 User Grid\(s\); \d+ dropped field\(s\)/);
+      });
+
+    /** The personal saved filters of HS Activities are a User Filter issue: not in the grid report. */
+    const activities = path.join(__dirname, 'fixtures', 'hs-activities-by-contact.json');
+    const activitiesOrg = (): FakeConnection =>
+      fakeConnection(schemaSpecFromFixture(loadFixture('hs-activities-by-contact')));
+    test
+      .stdout()
+      .stderr()
+      .org(GridBuddyMigrate, activitiesOrg())
+      .command(['gmpkg:gridbuddy:migrate', '--file', activities, '--directory', dir('split')])
+      .org(GridBuddyMigrateUserFilters, activitiesOrg())
+      .command(['gmpkg:gridbuddy:migrate-userfilters', '--file', activities, '--directory', dir('split')])
+      .it('migrates User Filters with their own command, files and report', async (ctx) => {
+        const expected = await convertFixture(loadFixture('hs-activities-by-contact'));
+        const files = (folder: string): string[] =>
+          listJsonFiles(path.join(dir('split'), folder))
+            .map((f) => path.relative(path.join(dir('split'), folder), f))
+            .sort();
+
+        expect(files('userfilters')).to.deep.equal(
+          expected.userFilters.map((f) => path.join(f.objectApiName, String(f.gridName), `${f.name}.json`)).sort()
         );
+        for (const filter of expected.userFilters) {
+          const file = path.join(dir('split'), 'userfilters', filter.objectApiName, String(filter.gridName));
+          expect(JSON.parse(fs.readFileSync(path.join(file, `${filter.name}.json`), 'utf8'))).to.deep.equal(filter);
+        }
+
+        const parent = expected.grids[0].fullName;
+        const gridReport = fs.readFileSync(path.join(dir('split'), `${parent}.report.md`), 'utf8');
+        const filterReport = fs.readFileSync(path.join(dir('split'), `${parent}.userfilters.report.md`), 'utf8');
+        expect(gridReport).to.not.contain('personal saved filter');
+        expect(gridReport).to.contain('gridbuddy migrate-userfilters');
+        expect(filterReport).to.contain('# GridBuddy User Filter migration report: HS Activities by Contact');
+        expect(filterReport).to.contain('personal saved filter(s) not migrated');
+        expect(filterReport).to.not.contain('Grouping on');
+        expect(ctx.stdout).to.contain(`HS Activities by Contact: ${expected.userFilters.length} User Filter(s);`);
       });
 
     const input = dir('in');

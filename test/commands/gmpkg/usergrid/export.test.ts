@@ -11,9 +11,7 @@ describe('gmpkg usergrid export', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gm-usergrid-export-'));
   after(() => fs.rmSync(root, { recursive: true, force: true }));
 
-  const dir = (name: string): string => path.join(root, name);
-
-  /** The source org, with its grid's settings. */
+  /** The source org, whose grid has User Filters and Filter Links. */
   const org = (): ReturnType<typeof sourceOrg> => {
     const source = sourceOrg();
     Object.assign(source.grids[0], {
@@ -22,14 +20,6 @@ describe('gmpkg usergrid export', () => {
       gmpkg__Filter__c: '{"and":[]}',
       OwnerId: '005000000000001AAA',
     });
-    // A global User Filter of the grid's object: GridMate shows it on the grid.
-    source.addPref({
-      Name: 'Big deals',
-      gmpkg__xPeference_Type__c: 'User Filter',
-      gmpkg__xObject_Name__c: 'Opportunity',
-      gmpkg__xDataGrid_Name__c: null,
-      gmpkg__xPreference_Value__c: '{"and":[{"Amount":{"operator":">","value":100000}}]}',
-    });
     return source;
   };
 
@@ -37,36 +27,11 @@ describe('gmpkg usergrid export', () => {
     .stdout()
     .stderr()
     .org(UserGridExport, org())
-    .command([
-      'gmpkg:usergrid:export',
-      '--name',
-      'My_Pipeline',
-      '--directory',
-      dir('with-flags'),
-      '--include-user-filters',
-      '--include-filter-links',
-    ])
-    .it("exports the grid's User Filters, the global ones of its object, and its Filter Links", () => {
-      const files = readTree(dir('with-flags'));
-      expect(Object.keys(files).sort()).to.deep.equal(
-        [
-          'My_Pipeline.json',
-          path.join('filterlinks', 'Opportunity', 'My_Pipeline', 'NSW.json'),
-          path.join('filterlinks', 'Opportunity', 'My_Pipeline', 'Open_ mine.json'),
-          path.join('userfilters', 'Opportunity', 'Big deals.json'),
-          path.join('userfilters', 'Opportunity', 'My_Pipeline', 'NSW.json'),
-          path.join('userfilters', 'Opportunity', 'My_Pipeline', 'Open_ mine.json'),
-        ].sort()
-      );
+    .command(['gmpkg:usergrid:export', '--name', 'My_Pipeline', '--directory', root])
+    .it('exports the grid only: User Filters and Filter Links have their own commands', () => {
+      const files = readTree(root);
+      expect(Object.keys(files)).to.deep.equal(['My_Pipeline.json']);
+      expect(files['My_Pipeline.json']).to.include({ fullName: 'My_Pipeline', objectApiName: 'Opportunity' });
       expect(files['My_Pipeline.json']).to.not.have.property('userFilters');
-    });
-
-  test
-    .stdout()
-    .stderr()
-    .org(UserGridExport, org())
-    .command(['gmpkg:usergrid:export', '--name', 'My_Pipeline', '--directory', dir('without-flags')])
-    .it('exports the grid only without the flags', () => {
-      expect(Object.keys(readTree(dir('without-flags')))).to.deep.equal(['My_Pipeline.json']);
     });
 });
