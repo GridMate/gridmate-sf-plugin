@@ -15,7 +15,8 @@ import GridBuddyMigrate, {
   UserGridFile,
 } from '../../../../src/commands/gmpkg/gridbuddy/migrate';
 import GridBuddyMigrateUserFilters from '../../../../src/commands/gmpkg/gridbuddy/migrate-userfilters';
-import { listJsonFiles, UserFilterFile } from '../../../../src/common/preferences';
+import { listJsonFiles } from '../../../../src/engine/fileOrganizer';
+import { UserFilterFile } from '../../../../src/definitions/userFilter';
 import {
   FakeConnection,
   fakeConnection,
@@ -1202,14 +1203,14 @@ describe('gmpkg gridbuddy migrate', () => {
       .stderr()
       .org(GridBuddyMigrate, courses())
       .command(['gmpkg:gridbuddy:migrate', '--file', source, '--directory', dir('out')])
-      .it('writes one file per User Grid and a report', async (ctx) => {
+      .it('writes one file per User Grid to usergrids/ and a report to reports/', async (ctx) => {
         const result = resultOf(ctx);
         const expected = await convertFixture(loadFixture('managing-courses'));
 
         expect(result).to.have.length(1);
         expect(result[0].source).to.equal(source);
         expect(result[0].grids).to.deep.equal(
-          expected.grids.map((g) => path.join(dir('out'), g.objectApiName, `${g.fullName}.json`))
+          expected.grids.map((g) => path.join(dir('out'), 'usergrids', `${g.fullName}.json`))
         );
         for (const [i, file] of result[0].grids.entries()) {
           expect(JSON.parse(fs.readFileSync(file, 'utf8'))).to.deep.equal(expected.grids[i]);
@@ -1217,6 +1218,7 @@ describe('gmpkg gridbuddy migrate', () => {
 
         expect(fs.existsSync(path.join(dir('out'), 'userfilters'))).to.equal(false);
 
+        expect(result[0].report).to.equal(path.join(dir('out'), 'reports', `${expected.grids[0].fullName}.report.md`));
         const report = fs.readFileSync(String(result[0].report), 'utf8');
         expect(report).to.contain('# GridBuddy migration report: Managing Courses');
         expect(ctx.stdout).to.match(/^Managing Courses: 2 User Grid\(s\); \d+ dropped field\(s\)/);
@@ -1240,17 +1242,19 @@ describe('gmpkg gridbuddy migrate', () => {
             .map((f) => path.relative(path.join(dir('split'), folder), f))
             .sort();
 
-        expect(files('userfilters')).to.deep.equal(
-          expected.userFilters.map((f) => path.join(f.objectApiName, String(f.gridName), `${f.name}.json`)).sort()
-        );
+        const fileOf = (f: UserFilterFile): string => `${f.objectApiName}.${String(f.gridName)}.${f.name}.json`;
+        expect(files('userfilters')).to.deep.equal(expected.userFilters.map(fileOf).sort());
         for (const filter of expected.userFilters) {
-          const file = path.join(dir('split'), 'userfilters', filter.objectApiName, String(filter.gridName));
-          expect(JSON.parse(fs.readFileSync(path.join(file, `${filter.name}.json`), 'utf8'))).to.deep.equal(filter);
+          const file = path.join(dir('split'), 'userfilters', fileOf(filter));
+          expect(JSON.parse(fs.readFileSync(file, 'utf8'))).to.deep.equal(filter);
         }
 
         const parent = expected.grids[0].fullName;
-        const gridReport = fs.readFileSync(path.join(dir('split'), `${parent}.report.md`), 'utf8');
-        const filterReport = fs.readFileSync(path.join(dir('split'), `${parent}.userfilters.report.md`), 'utf8');
+        const gridReport = fs.readFileSync(path.join(dir('split'), 'reports', `${parent}.report.md`), 'utf8');
+        const filterReport = fs.readFileSync(
+          path.join(dir('split'), 'reports', `${parent}.userfilters.report.md`),
+          'utf8'
+        );
         expect(gridReport).to.not.contain('personal saved filter');
         expect(gridReport).to.contain('gridbuddy migrate-userfilters');
         expect(filterReport).to.contain('# GridBuddy User Filter migration report: HS Activities by Contact');
@@ -1276,6 +1280,23 @@ describe('gmpkg gridbuddy migrate', () => {
         expect(ctx.stderr).to.contain(
           `Warning: ${path.join(input, 'other.json')} is not a GridBuddy export file; skipped`
         );
+      });
+
+    const exported = dir('exported');
+    test
+      .stdout()
+      .stderr()
+      .org(GridBuddyMigrate, courses())
+      .do(() => {
+        fs.mkdirSync(path.join(exported, 'gridbuddy'), { recursive: true });
+        fs.copyFileSync(source, path.join(exported, 'gridbuddy', 'Managing Courses.json'));
+        fs.mkdirSync(path.join(exported, 'usergrids'), { recursive: true });
+        fs.writeFileSync(path.join(exported, 'usergrids', 'Old.json'), '{"fullName":"Old"}');
+      })
+      .command(['gmpkg:gridbuddy:migrate', '--file', exported, '--directory', exported])
+      .it('reads only the gridbuddy/ folder of an export directory', (ctx) => {
+        expect(resultOf(ctx).map((r) => path.basename(r.source))).to.deep.equal(['Managing Courses.json']);
+        expect(ctx.stderr).to.not.contain('is not a GridBuddy export file');
       });
 
     test

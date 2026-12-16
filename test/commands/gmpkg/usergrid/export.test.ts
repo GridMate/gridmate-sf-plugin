@@ -27,11 +27,29 @@ describe('gmpkg usergrid export', () => {
     .stdout()
     .stderr()
     .org(UserGridExport, org())
-    .command(['gmpkg:usergrid:export', '--name', 'My_Pipeline', '--directory', root])
-    .it('exports the grid only: User Filters and Filter Links have their own commands', () => {
-      const files = readTree(root);
-      expect(Object.keys(files)).to.deep.equal(['My_Pipeline.json']);
-      expect(files['My_Pipeline.json']).to.include({ fullName: 'My_Pipeline', objectApiName: 'Opportunity' });
-      expect(files['My_Pipeline.json']).to.not.have.property('userFilters');
+    .command(['gmpkg:usergrid:export', '--name', 'My_Pipeline', '--directory', path.join(root, 'name')])
+    .it(
+      'writes the grid to usergrids/, without its User Filters and Filter Links (they have their own commands)',
+      () => {
+        const files = readTree(path.join(root, 'name'));
+        const file = path.join('usergrids', 'My_Pipeline.json');
+        expect(Object.keys(files)).to.deep.equal([file]);
+        expect(files[file]).to.include({ fullName: 'My_Pipeline', objectApiName: 'Opportunity' });
+        expect(files[file]).to.not.have.property('userFilters');
+      }
+    );
+
+  const two = org();
+  two.grids.push({ ...two.grids[0], Id: 'a08000000000002AAA', gmpkg__Developer_Name__c: 'Other_Grid' });
+  test
+    .stdout()
+    .stderr()
+    .org(UserGridExport, two)
+    .command(['gmpkg:usergrid:export', '--directory', path.join(root, 'all')])
+    .it('exports every grid without --name or --query', () => {
+      expect(Object.keys(readTree(path.join(root, 'all')))).to.deep.equal([
+        path.join('usergrids', 'My_Pipeline.json'),
+        path.join('usergrids', 'Other_Grid.json'),
+      ]);
     });
 });

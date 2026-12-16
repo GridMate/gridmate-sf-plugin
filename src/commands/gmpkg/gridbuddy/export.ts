@@ -8,6 +8,7 @@ import { SfCommand, Flags } from '@salesforce/sf-plugins-core';
 import { Messages } from '@salesforce/core';
 import { Record } from 'jsforce';
 
+import { GRIDBUDDY_FOLDER } from '../../../engine/fileOrganizer';
 import type { GbFilter, GridBuddyExportFile, JsonObject } from './migrate';
 
 Messages.importMessagesDirectory(__dirname);
@@ -165,11 +166,7 @@ export default class GridBuddyExport extends SfCommand<GridBuddyExportResult> {
         globalMeta: globalMeta.filter((m) => JSON.stringify(def.actions ?? '').includes(String(m.Id).slice(0, 15))),
       };
 
-      const file = path.join(
-        flags.directory,
-        this.fileSafe(String(def.Parent_Object_Name)),
-        `${this.fileSafe(gridName)}.json`
-      );
+      const file = path.join(flags.directory, GRIDBUDDY_FOLDER, `${this.fileSafe(gridName)}.json`);
       fs.mkdirSync(path.dirname(file), { recursive: true });
       fs.writeFileSync(file, JSON.stringify(output, null, 2));
       files.push(file);
@@ -177,7 +174,7 @@ export default class GridBuddyExport extends SfCommand<GridBuddyExportResult> {
     }
 
     this.progress.finish();
-    this.log(`Exported ${files.length} GridBuddy grid(s) to ${flags.directory}`);
+    this.log(`Exported ${files.length} GridBuddy grid(s) to ${path.join(flags.directory, GRIDBUDDY_FOLDER)}`);
     return { files };
   }
 

@@ -18,6 +18,10 @@ import { SfCommand, Flags } from '@salesforce/sf-plugins-core';
 import { Connection, Messages } from '@salesforce/core';
 import { Record } from 'jsforce';
 
+import { USER_GRIDS_FOLDER } from '../../../engine/fileOrganizer';
+import { selectionFromFlags, selectRecords } from '../../../engine/recordSelector';
+import { OrgConnection } from '../../../engine/soqlQueries';
+
 Messages.importMessagesDirectory(__dirname);
 const messages = Messages.loadMessages('gmpkg', 'gmpkg.usergrid.export');
 
@@ -221,40 +225,19 @@ export default class UserGridExport extends SfCommand<boolean> {
   public async run(): Promise<boolean> {
     const { flags } = await this.parse(UserGridExport);
 
-    if (!flags.name && !flags.query) {
-      this.error('Missing query or api name)');
-    }
-
     // The flag's Connection comes from the copy of @salesforce/core inside sf-plugins-core.
     this.connection = flags['target-org'].getConnection(flags['api-version']) as unknown as Connection;
     await this.buildCache();
 
     const userGridFields = new Set((await this.connection.describe('gmpkg__xUser_Grid__c')).fields.map((f) => f.name));
-    const selectFields = [...USER_GRID_FIELDS, ...OPTIONAL_USER_GRID_FIELDS.filter((f) => userGridFields.has(f))].join(
-      ', '
+    const fields = [...USER_GRID_FIELDS, ...OPTIONAL_USER_GRID_FIELDS.filter((f) => userGridFields.has(f))];
+
+    // No --name and no --query: every User Grid.
+    const records = await selectRecords(
+      this.connection as unknown as OrgConnection,
+      { object: 'gmpkg__xUser_Grid__c', fields, nameField: 'gmpkg__Developer_Name__c' },
+      selectionFromFlags(flags)
     );
-
-    let records: Record[] = [];
-
-    if (flags.name) {
-      const whereCondition = `gmpkg__Developer_Name__c in ('${flags.name.split(',').join("','")}')`;
-      const soqlQuery = `SELECT ${selectFields} FROM gmpkg__xUser_Grid__c WHERE ${whereCondition}`;
-      records = (await this.connection.query(soqlQuery)).records;
-    }
-
-    if (flags.query) {
-      const chunkSize = 50;
-      const candidateRecords = (await this.connection.query(flags.query)).records;
-
-      for (let i = 0; i < candidateRecords.length; i += chunkSize) {
-        const chunk = candidateRecords.slice(i, i + chunkSize);
-        const whereCondition = `Id in ('${chunk.map((rec) => rec.Id).join("','")}')`;
-        const soqlQuery = `SELECT ${selectFields} FROM gmpkg__xUser_Grid__c WHERE ${whereCondition}`;
-
-        const chunkRecords = (await this.connection.query(soqlQuery)).records;
-        records = records.concat(chunkRecords);
-      }
-    }
 
     this.progress.start(0, {}, { title: 'Export progress' });
     this.progress.setTotal(records.length);
@@ -330,6 +313,7 @@ export default class UserGridExport extends SfCommand<boolean> {
     });
 
     this.progress.finish();
+    this.log(`${records.length} User Grid(s) exported to ${path.join(flags.directory, USER_GRIDS_FOLDER)}`);
     return true;
   }
 
@@ -500,7 +484,7 @@ export default class UserGridExport extends SfCommand<boolean> {
   }
 
   private saveRecord(outputRec: OutputRecord, directory: string): boolean {
-    const filePath = path.join(directory, String(outputRec.fullName));
+    const filePath = path.join(directory, USER_GRIDS_FOLDER, String(outputRec.fullName));
 
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
     fs.writeFileSync(`${filePath}.json`, JSON.stringify(outputRec.metadata, null, 2));

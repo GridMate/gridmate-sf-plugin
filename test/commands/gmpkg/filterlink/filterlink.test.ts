@@ -8,7 +8,8 @@ import FilterLinkExport from '../../../../src/commands/gmpkg/filterlink/export';
 import FilterLinkImport from '../../../../src/commands/gmpkg/filterlink/import';
 import UserFilterExport from '../../../../src/commands/gmpkg/userfilter/export';
 import UserFilterImport from '../../../../src/commands/gmpkg/userfilter/import';
-import { FilterLinkFile, ImportSummary } from '../../../../src/common/preferences';
+import { ImportSummary } from '../../../../src/engine/recordImporter';
+import { FilterLinkFile } from '../../../../src/definitions/filterLink';
 import { test } from '../gridbuddy/helpers';
 import { FILTER_LINK, readTree, sourceOrg, targetOrg, USER_FILTER } from '../preferences/fakeOrg';
 
@@ -50,13 +51,13 @@ describe('gmpkg filterlink', () => {
       .stdout()
       .stderr()
       .org(FilterLinkExport, sourceOrg())
-      .command(['gmpkg:filterlink:export', '--object', 'Opportunity', '--directory', dir('object')])
+      .command(['gmpkg:filterlink:export', '--directory', dir('all')])
       .it(
         'writes one file per link, naming its User Filter by key, and skips links to a deleted User Filter',
         (ctx) => {
-          expect(readTree(dir('object'))).to.deep.equal({
-            [path.join('filterlinks', 'Opportunity', 'My_Pipeline', 'NSW.json')]: nswLink,
-            [path.join('filterlinks', 'Opportunity', 'My_Pipeline', 'Open_ mine.json')]: {
+          expect(readTree(dir('all'))).to.deep.equal({
+            [path.join('filterlinks', 'Opportunity.My_Pipeline.NSW.json')]: nswLink,
+            [path.join('filterlinks', 'Opportunity.My_Pipeline.Open_ mine.json')]: {
               name: 'Open: mine',
               objectApiName: 'Opportunity',
               gridName: 'My_Pipeline',
@@ -73,7 +74,7 @@ describe('gmpkg filterlink', () => {
           expect(ctx.stderr).to.contain(
             'Filter Link "Gone" on grid My_Pipeline skipped: its User Filter (a07999999999999AAA) doesn\'t exist'
           );
-          expect(ctx.stdout).to.equal(`Exported 2 Filter Link(s) to ${dir('object')}\n`);
+          expect(ctx.stdout).to.equal(`Exported 2 Filter Link(s) to ${path.join(dir('all'), 'filterlinks')}\n`);
         }
       );
 
@@ -81,9 +82,12 @@ describe('gmpkg filterlink', () => {
       .stdout()
       .stderr()
       .org(FilterLinkExport, sourceOrg())
-      .command(['gmpkg:filterlink:export', '--directory', dir('none')])
-      .catch('Give exactly one of --query, --object and --all')
-      .it('needs exactly one selection');
+      .command(['gmpkg:filterlink:export', '--name', 'NSW', '--directory', dir('name')])
+      .it('exports the links of --name', () => {
+        expect(Object.keys(readTree(dir('name')))).to.deep.equal([
+          path.join('filterlinks', 'Opportunity.My_Pipeline.NSW.json'),
+        ]);
+      });
   });
 
   describe('import', () => {
@@ -93,9 +97,9 @@ describe('gmpkg filterlink', () => {
       .stdout()
       .stderr()
       .org(UserFilterExport, sourceOrg())
-      .command(['gmpkg:userfilter:export', '--all', '--directory', dir('round-trip')])
+      .command(['gmpkg:userfilter:export', '--directory', dir('round-trip')])
       .org(FilterLinkExport, sourceOrg())
-      .command(['gmpkg:filterlink:export', '--all', '--directory', dir('round-trip')])
+      .command(['gmpkg:filterlink:export', '--directory', dir('round-trip')])
       .org(UserFilterImport, target)
       .command(['gmpkg:userfilter:import', '--directory', dir('round-trip')])
       .org(FilterLinkImport, target)

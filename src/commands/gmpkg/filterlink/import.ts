@@ -1,13 +1,9 @@
 import { SfCommand, Flags } from '@salesforce/sf-plugins-core';
 import { Messages } from '@salesforce/core';
 
-import {
-  ImportSummary,
-  importFiles,
-  importFilterLinks,
-  PreferenceConnection,
-  FILTER_LINKS_FOLDER,
-} from '../../../common/preferences';
+import { filesToImport, ImportSummary, importRecords } from '../../../engine/recordImporter';
+import { OrgConnection } from '../../../engine/soqlQueries';
+import { FILTER_LINK } from '../../../definitions/filterLink';
 
 Messages.importMessagesDirectory(__dirname);
 const messages = Messages.loadMessages('gmpkg', 'gmpkg.filterlink.import');
@@ -52,10 +48,11 @@ export default class FilterLinkImport extends SfCommand<ImportSummary> {
 
     if (!flags.file && !flags.directory) this.error('Missing --file or --directory');
 
-    const files = importFiles(FILTER_LINKS_FOLDER, flags.file, flags.directory);
+    const files = filesToImport(FILTER_LINK, flags.file, flags.directory);
     if (files.length === 0) this.error('No Filter Link file found');
 
-    const connection = flags['target-org'].getConnection(flags['api-version']) as unknown as PreferenceConnection;
-    return importFilterLinks(connection, files, this, flags.owner);
+    // The flag's Connection comes from the copy of @salesforce/core inside sf-plugins-core.
+    const connection = flags['target-org'].getConnection(flags['api-version']) as unknown as OrgConnection;
+    return importRecords(connection, FILTER_LINK, files, this, flags.owner);
   }
 }

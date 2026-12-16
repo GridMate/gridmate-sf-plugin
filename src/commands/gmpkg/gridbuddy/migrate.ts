@@ -9,7 +9,15 @@ import { SfCommand, Flags } from '@salesforce/sf-plugins-core';
 import { Messages } from '@salesforce/core';
 import { DescribeSObjectResult, Field } from 'jsforce';
 
-import { UserFilterFile } from '../../../common/preferences';
+import {
+  GRIDBUDDY_FOLDER,
+  importFiles,
+  REPORTS_FOLDER,
+  USER_GRIDS_FOLDER,
+  writeJson,
+} from '../../../engine/fileOrganizer';
+import { allExportFolders } from '../../../definitions/registry';
+import { UserFilterFile } from '../../../definitions/userFilter';
 
 Messages.importMessagesDirectory(__dirname);
 const messages = Messages.loadMessages('gmpkg', 'gmpkg.gridbuddy.migrate');
@@ -570,13 +578,13 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
 
       const written: string[] = [];
       for (const grid of result.grids) {
-        const file = path.join(flags.directory, grid.objectApiName, `${grid.fullName}.json`);
-        fs.mkdirSync(path.dirname(file), { recursive: true });
-        fs.writeFileSync(file, JSON.stringify(grid, null, 2));
+        const file = path.join(flags.directory, USER_GRIDS_FOLDER, `${grid.fullName}.json`);
+        writeJson(file, grid);
         written.push(file);
       }
 
-      const reportFile = path.join(flags.directory, `${result.grids[0].fullName}.report.md`);
+      const reportFile = path.join(flags.directory, REPORTS_FOLDER, `${result.grids[0].fullName}.report.md`);
+      fs.mkdirSync(path.dirname(reportFile), { recursive: true });
       fs.writeFileSync(reportFile, this.renderReport(result, 'grid'));
 
       const count = (kind: IssueKind): number => this.issuesOf(result, 'grid').filter((i) => i.kind === kind).length;
@@ -596,8 +604,8 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
   }
 
   /**
-   * Converts every GridBuddy export file of `target` (a file, or a directory read recursively), describing objects and
-   * fields with `connection`. Files that are not GridBuddy exports are skipped with a warning; a file that can't be
+   * Converts every GridBuddy export file of `target` (a file; or a directory: its gridbuddy/ folder when it has one,
+   * else its files), describing objects and fields with `connection`. Files that are not GridBuddy exports are skipped with a warning; a file that can't be
    * converted is returned with its error, also warned about. `gridbuddy migrate-userfilters`
    * converts with this, so it finds the same grids as `gridbuddy migrate`.
    */
@@ -609,7 +617,10 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
     this.connection = connection;
     const converted: ConvertedFile[] = [];
 
-    for (const source of this.listJsonFiles(target)) {
+    const sources = fs.statSync(target).isDirectory()
+      ? importFiles(GRIDBUDDY_FOLDER, undefined, target, allExportFolders())
+      : [target];
+    for (const source of sources) {
       const input = JSON.parse(fs.readFileSync(source, 'utf8')) as GridBuddyExportFile;
 
       if (!input.GBLite__Definition__c?.Parent_Object_Name) {
@@ -716,19 +727,6 @@ export default class GridBuddyMigrate extends SfCommand<GridBuddyMigrateResult> 
     lines.push('');
 
     return lines.join('\n');
-  }
-
-  private listJsonFiles(target: string): string[] {
-    if (!fs.statSync(target).isDirectory()) return [target];
-
-    return fs
-      .readdirSync(target)
-      .sort()
-      .flatMap((entry) => {
-        const full = path.join(target, entry);
-        if (fs.statSync(full).isDirectory()) return this.listJsonFiles(full);
-        return full.endsWith('.json') ? [full] : [];
-      });
   }
 
   // ===========================================================================

@@ -4,7 +4,7 @@ Export GridBuddy grids
 
 # description
 
-Writes one JSON file per GridBuddy grid definition (GBLite__GridBuddySettings__c with Default_Definition__c = true) to <directory>/<object>/<grid name>.json. Each file holds the parsed definition, the saved filters of every user of that grid (kept for reference; "sf gmpkg gridbuddy migrate" doesn't convert them), and the GBLite__GB_Global_Meta__c records its actions reference.
+Writes one JSON file per GridBuddy grid definition (`GBLite__GridBuddySettings__c` with `GBLite__Default_Definition__c` = true) to <directory>/gridbuddy/<grid name>.json. Each file holds the parsed definition, the saved filters of every user of that grid (kept for reference; "sf gmpkg gridbuddy migrate" doesn't convert them), and the `GBLite__GB_Global_Meta__c` records its actions reference.
 
 Without --name or --query, every grid is exported. One definition is exported per grid name. When several definitions of a grid are marked default, the one whose Id --query returns is exported, otherwise the highest Grid_Version; the others are listed in a warning.
 

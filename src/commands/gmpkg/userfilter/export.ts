@@ -1,7 +1,10 @@
 import { SfCommand, Flags } from '@salesforce/sf-plugins-core';
 import { Messages } from '@salesforce/core';
 
-import { exportUserFilters, PreferenceConnection, selectionFromFlags } from '../../../common/preferences';
+import { exportRecords } from '../../../engine/recordExporter';
+import { selectionFromFlags } from '../../../engine/recordSelector';
+import { OrgConnection } from '../../../engine/soqlQueries';
+import { USER_FILTER } from '../../../definitions/userFilter';
 
 Messages.importMessagesDirectory(__dirname);
 const messages = Messages.loadMessages('gmpkg', 'gmpkg.userfilter.export');
@@ -19,22 +22,16 @@ export default class UserFilterExport extends SfCommand<UserFilterExportResult> 
       required: true,
     }),
 
+    name: Flags.string({
+      summary: messages.getMessage('flags.name.summary'),
+      char: 'n',
+      required: false,
+    }),
+
     query: Flags.string({
       summary: messages.getMessage('flags.query.summary'),
       char: 'q',
       required: false,
-    }),
-
-    object: Flags.string({
-      summary: messages.getMessage('flags.object.summary'),
-      char: 's',
-      required: false,
-    }),
-
-    all: Flags.boolean({
-      summary: messages.getMessage('flags.all.summary'),
-      char: 'a',
-      default: false,
     }),
 
     directory: Flags.string({
@@ -52,13 +49,9 @@ export default class UserFilterExport extends SfCommand<UserFilterExportResult> 
   public async run(): Promise<UserFilterExportResult> {
     const { flags } = await this.parse(UserFilterExport);
 
-    const selection = selectionFromFlags(flags);
-    if (typeof selection === 'string') this.error(selection);
-
-    const connection = flags['target-org'].getConnection(flags['api-version']) as unknown as PreferenceConnection;
-    const files = await exportUserFilters(connection, selection, flags.directory);
-
-    this.log(`Exported ${files.length} User Filter(s) to ${flags.directory}`);
+    // The flag's Connection comes from the copy of @salesforce/core inside sf-plugins-core.
+    const connection = flags['target-org'].getConnection(flags['api-version']) as unknown as OrgConnection;
+    const files = await exportRecords(connection, USER_FILTER, selectionFromFlags(flags), flags.directory, this);
     return { files };
   }
 }

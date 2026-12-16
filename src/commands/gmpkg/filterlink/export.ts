@@ -1,7 +1,10 @@
 import { SfCommand, Flags } from '@salesforce/sf-plugins-core';
 import { Messages } from '@salesforce/core';
 
-import { exportFilterLinks, PreferenceConnection, selectionFromFlags } from '../../../common/preferences';
+import { exportRecords } from '../../../engine/recordExporter';
+import { selectionFromFlags } from '../../../engine/recordSelector';
+import { OrgConnection } from '../../../engine/soqlQueries';
+import { FILTER_LINK } from '../../../definitions/filterLink';
 
 Messages.importMessagesDirectory(__dirname);
 const messages = Messages.loadMessages('gmpkg', 'gmpkg.filterlink.export');
@@ -19,22 +22,16 @@ export default class FilterLinkExport extends SfCommand<FilterLinkExportResult> 
       required: true,
     }),
 
+    name: Flags.string({
+      summary: messages.getMessage('flags.name.summary'),
+      char: 'n',
+      required: false,
+    }),
+
     query: Flags.string({
       summary: messages.getMessage('flags.query.summary'),
       char: 'q',
       required: false,
-    }),
-
-    object: Flags.string({
-      summary: messages.getMessage('flags.object.summary'),
-      char: 's',
-      required: false,
-    }),
-
-    all: Flags.boolean({
-      summary: messages.getMessage('flags.all.summary'),
-      char: 'a',
-      default: false,
     }),
 
     directory: Flags.string({
@@ -52,13 +49,9 @@ export default class FilterLinkExport extends SfCommand<FilterLinkExportResult> 
   public async run(): Promise<FilterLinkExportResult> {
     const { flags } = await this.parse(FilterLinkExport);
 
-    const selection = selectionFromFlags(flags);
-    if (typeof selection === 'string') this.error(selection);
-
-    const connection = flags['target-org'].getConnection(flags['api-version']) as unknown as PreferenceConnection;
-    const files = await exportFilterLinks(connection, selection, flags.directory, this);
-
-    this.log(`Exported ${files.length} Filter Link(s) to ${flags.directory}`);
+    // The flag's Connection comes from the copy of @salesforce/core inside sf-plugins-core.
+    const connection = flags['target-org'].getConnection(flags['api-version']) as unknown as OrgConnection;
+    const files = await exportRecords(connection, FILTER_LINK, selectionFromFlags(flags), flags.directory, this);
     return { files };
   }
 }

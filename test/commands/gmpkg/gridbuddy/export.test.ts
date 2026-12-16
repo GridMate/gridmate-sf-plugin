@@ -38,10 +38,10 @@ describe('gmpkg gridbuddy export', () => {
     .org(GridBuddyExport, twoGrids())
     .command(['gmpkg:gridbuddy:export', '--name', 'Managing Courses', '--directory', dir('by-name')])
     .it('exports a grid by name, in the format migrate reads', (ctx) => {
-      const file = path.join(dir('by-name'), 'Summer_Program_Course__c', 'Managing Courses.json');
+      const file = path.join(dir('by-name'), 'gridbuddy', 'Managing Courses.json');
       expect(filesOf(ctx)).to.deep.equal([file]);
       expect(read(file)).to.deep.equal(courses);
-      expect(ctx.stdout).to.equal(`Exported 1 GridBuddy grid(s) to ${dir('by-name')}\n`);
+      expect(ctx.stdout).to.equal(`Exported 1 GridBuddy grid(s) to ${path.join(dir('by-name'), 'gridbuddy')}\n`);
     });
 
   const everyGrid = fakeOrg(
@@ -61,9 +61,9 @@ describe('gmpkg gridbuddy export', () => {
           .map((f) => path.relative(dir('all'), f))
           .sort()
       ).to.deep.equal([
-        path.join('Contact', 'HS Activities by Contact.json'),
-        path.join('Contact', 'Update Contact Owner.json'),
-        path.join('Summer_Program_Course__c', 'Managing Courses.json'),
+        path.join('gridbuddy', 'HS Activities by Contact.json'),
+        path.join('gridbuddy', 'Managing Courses.json'),
+        path.join('gridbuddy', 'Update Contact Owner.json'),
       ]);
       expect(everyGrid.queries[0]).to.match(/GBLite__Default_Definition__c = true$/);
       expect(everyGrid.queries[1]).to.contain('GBLite__Default_Definition__c = false AND GBLite__Grid_Name__c IN (');

@@ -4,7 +4,8 @@ import * as path from 'path';
 import { SfCommand, Flags } from '@salesforce/sf-plugins-core';
 import { Messages } from '@salesforce/core';
 
-import { FileNamer, userFilterPath, writeJson } from '../../../common/preferences';
+import { FileNamer, REPORTS_FOLDER, writeJson } from '../../../engine/fileOrganizer';
+import { USER_FILTER } from '../../../definitions/userFilter';
 import GridBuddyMigrate, { DescribeSource } from './migrate';
 
 Messages.importMessagesDirectory(__dirname);
@@ -70,13 +71,17 @@ export default class GridBuddyMigrateUserFilters extends SfCommand<GridBuddyMigr
       }
 
       const userFilters = result.userFilters.map((f) => {
-        const file = userFilterPath(flags.directory, f, namer);
+        const file = USER_FILTER.filePath(flags.directory, f, namer);
         writeJson(file, f);
         return file;
       });
 
-      const reportFile = path.join(flags.directory, `${result.grids[0].fullName}.userfilters.report.md`);
-      fs.mkdirSync(flags.directory, { recursive: true });
+      const reportFile = path.join(
+        flags.directory,
+        REPORTS_FOLDER,
+        `${result.grids[0].fullName}.userfilters.report.md`
+      );
+      fs.mkdirSync(path.dirname(reportFile), { recursive: true });
       fs.writeFileSync(reportFile, converter.renderReport(result, 'userfilter'));
 
       const leftOut = converter.issuesOf(result, 'userfilter').filter((i) => i.kind === 'skipped').length;

@@ -87,6 +87,12 @@
           "userfilter": {
             "description": "Export and import GM - User Filters"
           },
+          "userkanban": {
+            "description": "Export and import GM - User Kanban Boards"
+          },
+          "usercalendar": {
+            "description": "Export and import GM - User Calendars"
+          },
           "filterlink": {
             "description": "Export and import GM - Quick Filter Links"
           }

@@ -9,6 +9,8 @@ export type Row = { [field: string]: any };
 const OBJECTS = {
   pref: 'gmpkg__xDataGrid_Preference__c',
   grid: 'gmpkg__xUser_Grid__c',
+  kanban: 'gmpkg__xUser_Kanban__c',
+  calendar: 'gmpkg__xUser_Calendar__c',
   user: 'User',
 };
 
@@ -32,13 +34,15 @@ function matches(row: Row, where: string): boolean {
 }
 
 /**
- * An org holding User Grids, users and gmpkg__xDataGrid_Preference__c records, answering the SOQL and DML the
+ * An org holding User Grids, User Kanban Boards, User Calendars, users and gmpkg__xDataGrid_Preference__c records, answering the SOQL and DML the
  * preference and User Grid commands send.
  */
 export class FakeOrg {
   public readonly queries: string[] = [];
   public prefs: Row[] = [];
   public grids: Row[] = [];
+  public kanbans: Row[] = [];
+  public calendars: Row[] = [];
   public users: Row[] = [
     { Id: '005000000000001AAA', Username: 'admin@source.org' },
     { Id: '005000000000002AAA', Username: 'jane@source.org' },
@@ -79,13 +83,9 @@ export class FakeOrg {
     });
 
     if (object === OBJECTS.user) return Promise.resolve({ records: this.users.filter((u) => matches(u, where)) });
-    if (object === OBJECTS.grid) {
-      return Promise.resolve({ records: this.grids.filter((g) => matches(g, where)).map(withOwner) });
-    }
-    if (object === OBJECTS.pref) {
-      return Promise.resolve({ records: this.prefs.filter((p) => matches(p, where)).map(withOwner) });
-    }
-    return Promise.reject(new Error(`Unexpected object: ${object}`));
+    const table = this.table(object);
+    if (!table) return Promise.reject(new Error(`Unexpected object: ${object}`));
+    return Promise.resolve({ records: table.filter((r) => matches(r, where)).map(withOwner) });
   }
 
   public insert(type: string, input: Row | Row[]): Promise<any> {
@@ -96,9 +96,9 @@ export class FakeOrg {
       if (Owner && !ownerId) return { success: false, errors: [{ message: `No user ${String(Owner.Username)}` }] };
 
       const record = { ...fields, Id: this.newId(), OwnerId: fields.OwnerId ?? ownerId ?? this.runningUserId };
-      if (type === OBJECTS.pref) this.prefs.push(record);
-      else if (type === OBJECTS.grid) this.grids.push(record);
-      else return { success: false, errors: [{ message: `Unexpected object ${type}` }] };
+      const table = this.table(type);
+      if (!table) return { success: false, errors: [{ message: `Unexpected object ${type}` }] };
+      table.push(record);
       return { success: true, id: record.Id };
     });
     return Promise.resolve(Array.isArray(input) ? results : results[0]);
@@ -106,7 +106,7 @@ export class FakeOrg {
 
   public update(type: string, input: Row | Row[]): Promise<any> {
     const rows = Array.isArray(input) ? input : [input];
-    const table = type === OBJECTS.pref ? this.prefs : this.grids;
+    const table = this.table(type) ?? [];
     const results = rows.map((row) => {
       const { Owner, ...fields } = row;
       const record = table.find((r) => r.Id === row.Id);
@@ -116,6 +116,14 @@ export class FakeOrg {
       return { success: true, id: record.Id };
     });
     return Promise.resolve(Array.isArray(input) ? results : results[0]);
+  }
+
+  public table(object: string): Row[] | undefined {
+    if (object === OBJECTS.pref) return this.prefs;
+    if (object === OBJECTS.grid) return this.grids;
+    if (object === OBJECTS.kanban) return this.kanbans;
+    if (object === OBJECTS.calendar) return this.calendars;
+    return undefined;
   }
 
   public identity(): Promise<{ user_id: string }> {

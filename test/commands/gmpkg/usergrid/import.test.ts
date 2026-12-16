@@ -5,7 +5,8 @@ import * as os from 'os';
 import * as path from 'path';
 import { expect } from '@oclif/test';
 import UserGridImport from '../../../../src/commands/gmpkg/usergrid/import';
-import { FilterLinkFile, UserFilterFile } from '../../../../src/common/preferences';
+import { FilterLinkFile } from '../../../../src/definitions/filterLink';
+import { UserFilterFile } from '../../../../src/definitions/userFilter';
 import { test } from '../gridbuddy/helpers';
 import { targetOrg } from '../preferences/fakeOrg';
 
@@ -35,7 +36,7 @@ describe('gmpkg usergrid import', () => {
       fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
       fs.writeFileSync(path.join(dir, file), JSON.stringify(content));
     };
-    write(path.join('Opportunity', 'My_Pipeline.json'), {
+    write(path.join('usergrids', 'My_Pipeline.json'), {
       fullName: 'My_Pipeline',
       label: 'My Pipeline',
       objectApiName: 'Opportunity',
@@ -44,8 +45,8 @@ describe('gmpkg usergrid import', () => {
       sort: [],
       related: [],
     });
-    write(path.join('userfilters', 'Opportunity', 'My_Pipeline', 'NSW.json'), nsw);
-    write(path.join('filterlinks', 'Opportunity', 'My_Pipeline', 'NSW.json'), nswLink);
+    write(path.join('userfilters', 'Opportunity.My_Pipeline.NSW.json'), nsw);
+    write(path.join('filterlinks', 'Opportunity.My_Pipeline.NSW.json'), nswLink);
     return dir;
   };
 
@@ -55,8 +56,39 @@ describe('gmpkg usergrid import', () => {
     .stderr()
     .org(UserGridImport, imported)
     .command(['gmpkg:usergrid:import', '--directory', migrated('grids')])
-    .it("imports the grids only, and doesn't read User Filter and Filter Link files as grids", () => {
+    .it('imports the files of usergrids/ only', () => {
       expect(imported.grids.map((g) => g.gmpkg__Developer_Name__c)).to.deep.equal(['My_Pipeline']);
       expect(imported.prefs).to.have.length(0);
+    });
+
+  /** A folder exported before usergrids/ (flat files), then partly exported again. */
+  const mixed = (): string => {
+    const dir = path.join(root, 'mixed');
+    const grid = (name: string, label: string): object => ({
+      fullName: name,
+      label,
+      objectApiName: 'Opportunity',
+      filter: { type: 'Advanced', value: { and: [] } },
+      related: [],
+    });
+    fs.mkdirSync(path.join(dir, 'usergrids'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'usergrids', 'My_Pipeline.json'), JSON.stringify(grid('My_Pipeline', 'New')));
+    fs.writeFileSync(path.join(dir, 'My_Pipeline.json'), JSON.stringify(grid('My_Pipeline', 'Old')));
+    fs.writeFileSync(path.join(dir, 'Other_Grid.json'), JSON.stringify(grid('Other_Grid', 'Other')));
+    return dir;
+  };
+
+  const fromMixed = targetOrg();
+  test
+    .stdout()
+    .stderr()
+    .org(UserGridImport, fromMixed)
+    .command(['gmpkg:usergrid:import', '--directory', mixed()])
+    .it('reads usergrids/ and the older flat files; a grid in both comes from usergrids/', (ctx) => {
+      expect(fromMixed.grids.map((g) => [g.gmpkg__Developer_Name__c, g.Name])).to.have.deep.members([
+        ['My_Pipeline', 'New'],
+        ['Other_Grid', 'Other'],
+      ]);
+      expect(ctx.stderr).to.contain('User Grid My_Pipeline is also in');
     });
 });

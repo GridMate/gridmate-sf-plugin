@@ -12,14 +12,15 @@
 /* eslint-disable @typescript-eslint/no-unsafe-call */
 /* eslint-disable  class-methods-use-this */
 
-import * as path from 'path';
 import * as fs from 'fs';
+import * as path from 'path';
 
 import { SfCommand, Flags } from '@salesforce/sf-plugins-core';
 import { Connection, Messages } from '@salesforce/core';
 import { Record } from 'jsforce';
 
-import { FILTER_LINKS_FOLDER, USER_FILTERS_FOLDER } from '../../../common/preferences';
+import { listJsonFiles, USER_GRIDS_FOLDER } from '../../../engine/fileOrganizer';
+import { allExportFolders } from '../../../definitions/registry';
 
 Messages.importMessagesDirectory(__dirname);
 const messages = Messages.loadMessages('gmpkg', 'gmpkg.usergrid.import');
@@ -189,33 +190,9 @@ export default class UserGridImport extends SfCommand<boolean> {
     this.connection = flags['target-org'].getConnection(flags['api-version']) as unknown as Connection;
     await this.buildCache();
 
-    const fileList: string[] = [];
-
-    if (flags.file) {
-      fileList.push(flags.file);
-    }
-
-    if (flags.directory) {
-      const getFiles = (dir: string): void => {
-        fs.readdirSync(dir).forEach((file) => {
-          const filePath = path.join(String(dir), file);
-          const fileStat = fs.statSync(filePath);
-
-          if (fileStat.isDirectory()) {
-            // User Filter and Filter Link files are not grids.
-            if (file !== USER_FILTERS_FOLDER && file !== FILTER_LINKS_FOLDER) getFiles(filePath);
-          } else if (!fileList.includes(filePath) && filePath.endsWith('.json')) {
-            fileList.push(filePath);
-          }
-        });
-      };
-
-      getFiles(flags.directory);
-    }
-
-    const inputs = fileList
-      .map((file) => ({ file, inputRec: JSON.parse(String(fs.readFileSync(file))) as InputRecord }))
-      .sort((a, b) => Number(a.inputRec.related?.length > 0) - Number(b.inputRec.related?.length > 0));
+    const inputs = this.readInputs(flags.file, flags.directory).sort(
+      (a, b) => Number(a.inputRec.related?.length > 0) - Number(b.inputRec.related?.length > 0)
+    );
 
     this.progress.start(0, {}, { title: 'Import progress' });
     this.progress.setTotal(inputs.length);
@@ -294,6 +271,35 @@ export default class UserGridImport extends SfCommand<boolean> {
     this.progress.finish();
 
     return true;
+  }
+
+  /**
+   * The grids to import: --file, and with --directory the files of <directory>/usergrids and those directly in the
+   * directory (or in sub-folders that aren't another command's), as exports wrote them before usergrids/. A grid in
+   * both is imported once, from usergrids/.
+   */
+  private readInputs(file?: string, directory?: string): Array<{ file: string; inputRec: InputRecord }> {
+    const files = file ? [file] : [];
+    if (directory) {
+      files.push(
+        ...listJsonFiles(path.join(directory, USER_GRIDS_FOLDER)),
+        ...listJsonFiles(directory, allExportFolders())
+      );
+    }
+
+    const byName = new Map<string, string>();
+    return [...new Set(files)]
+      .map((f) => ({ file: f, inputRec: JSON.parse(String(fs.readFileSync(f))) as InputRecord }))
+      .filter(({ file: f, inputRec }) => {
+        const name = String(inputRec.fullName).toLowerCase();
+        const kept = byName.get(name);
+        if (kept) {
+          this.warn(`${f}: User Grid ${inputRec.fullName} is also in ${kept}; skipped`);
+          return false;
+        }
+        byName.set(name, f);
+        return true;
+      });
   }
 
   /**

@@ -6,7 +6,8 @@ import * as path from 'path';
 import { expect } from '@oclif/test';
 import UserFilterExport from '../../../../src/commands/gmpkg/userfilter/export';
 import UserFilterImport from '../../../../src/commands/gmpkg/userfilter/import';
-import { ImportSummary, UserFilterFile } from '../../../../src/common/preferences';
+import { ImportSummary } from '../../../../src/engine/recordImporter';
+import { UserFilterFile } from '../../../../src/definitions/userFilter';
 import { test } from '../gridbuddy/helpers';
 import { FakeOrg, readTree, sourceOrg, targetOrg, USER_FILTER } from '../preferences/fakeOrg';
 
@@ -41,37 +42,40 @@ describe('gmpkg userfilter', () => {
       .stdout()
       .stderr()
       .org(UserFilterExport, sourceOrg())
-      .command(['gmpkg:userfilter:export', '--all', '--directory', dir('all')])
-      .it('writes one file per User Filter: global ones in the object folder, the others in a grid folder', (ctx) => {
-        expect(readTree(dir('all'))).to.deep.equal({
-          [path.join('userfilters', 'Opportunity', 'My_Pipeline', 'NSW.json')]: nsw,
-          [path.join('userfilters', 'Opportunity', 'My_Pipeline', 'Open_ mine.json')]: {
-            name: 'Open: mine',
-            objectApiName: 'Opportunity',
-            gridName: 'My_Pipeline',
-            description: '',
-            owner: { Id: '005000000000002AAA', username: 'jane@source.org' },
-            value: { and: [{ IsClosed: { operator: '=', value: false } }] },
-          },
-          [path.join('userfilters', 'User', 'Souhail.json')]: {
-            name: 'Souhail',
-            objectApiName: 'User',
-            gridName: '',
-            description: '',
-            owner: { Id: '005000000000001AAA', username: 'admin@source.org' },
-            value: { and: [{ Name: { operator: '=', value: 'Souhail Slaoui' } }] },
-          },
-        });
-        expect(ctx.stdout).to.equal(`Exported 3 User Filter(s) to ${dir('all')}\n`);
-      });
+      .command(['gmpkg:userfilter:export', '--directory', dir('all')])
+      .it(
+        'exports every User Filter without --name or --query, as <object>.<grid>.<name>.json or <object>.<name>.json',
+        (ctx) => {
+          expect(readTree(dir('all'))).to.deep.equal({
+            [path.join('userfilters', 'Opportunity.My_Pipeline.NSW.json')]: nsw,
+            [path.join('userfilters', 'Opportunity.My_Pipeline.Open_ mine.json')]: {
+              name: 'Open: mine',
+              objectApiName: 'Opportunity',
+              gridName: 'My_Pipeline',
+              description: '',
+              owner: { Id: '005000000000002AAA', username: 'jane@source.org' },
+              value: { and: [{ IsClosed: { operator: '=', value: false } }] },
+            },
+            [path.join('userfilters', 'User.Souhail.json')]: {
+              name: 'Souhail',
+              objectApiName: 'User',
+              gridName: '',
+              description: '',
+              owner: { Id: '005000000000001AAA', username: 'admin@source.org' },
+              value: { and: [{ Name: { operator: '=', value: 'Souhail Slaoui' } }] },
+            },
+          });
+          expect(ctx.stdout).to.equal(`Exported 3 User Filter(s) to ${path.join(dir('all'), 'userfilters')}\n`);
+        }
+      );
 
     test
       .stdout()
       .stderr()
       .org(UserFilterExport, sourceOrg())
-      .command(['gmpkg:userfilter:export', '--object', 'User', '--directory', dir('object')])
-      .it('exports the User Filters of one object', () => {
-        expect(Object.keys(readTree(dir('object')))).to.deep.equal([path.join('userfilters', 'User', 'Souhail.json')]);
+      .command(['gmpkg:userfilter:export', '--name', 'Souhail', '--directory', dir('name')])
+      .it('exports the User Filters of --name', () => {
+        expect(Object.keys(readTree(dir('name')))).to.deep.equal([path.join('userfilters', 'User.Souhail.json')]);
       });
 
     const queried = sourceOrg();
@@ -84,8 +88,8 @@ describe('gmpkg userfilter', () => {
       .command(['gmpkg:userfilter:export', '--query', soql, '--directory', dir('query')])
       .it('exports the User Filters a query returns, ignoring records of another type', () => {
         expect(Object.keys(readTree(dir('query')))).to.deep.equal([
-          path.join('userfilters', 'Opportunity', 'My_Pipeline', 'NSW.json'),
-          path.join('userfilters', 'Opportunity', 'My_Pipeline', 'Open_ mine.json'),
+          path.join('userfilters', 'Opportunity.My_Pipeline.NSW.json'),
+          path.join('userfilters', 'Opportunity.My_Pipeline.Open_ mine.json'),
         ]);
       });
 
@@ -96,20 +100,13 @@ describe('gmpkg userfilter', () => {
       .stdout()
       .stderr()
       .org(UserFilterExport, twins)
-      .command(['gmpkg:userfilter:export', '--object', 'Opportunity', '--directory', dir('twins')])
-      .it('numbers User Filters that would share a file', () => {
-        expect(
-          Object.keys(readTree(path.join(dir('twins'), 'userfilters', 'Opportunity', 'My_Pipeline')))
-        ).to.have.members(['NSW.json', 'NSW (2).json', 'Open_ mine.json']);
+      .command(['gmpkg:userfilter:export', '--name', 'NSW', '--directory', dir('twins')])
+      .it('exports every User Filter of a --name, numbering those that would share a file', () => {
+        expect(Object.keys(readTree(path.join(dir('twins'), 'userfilters')))).to.have.members([
+          'Opportunity.My_Pipeline.NSW.json',
+          'Opportunity.My_Pipeline.NSW (2).json',
+        ]);
       });
-
-    test
-      .stdout()
-      .stderr()
-      .org(UserFilterExport, sourceOrg())
-      .command(['gmpkg:userfilter:export', '--all', '--object', 'User', '--directory', dir('both')])
-      .catch('Give exactly one of --query, --object and --all')
-      .it('needs exactly one selection');
   });
 
   describe('import', () => {
@@ -121,7 +118,7 @@ describe('gmpkg userfilter', () => {
       .stdout()
       .stderr()
       .org(UserFilterExport, sourceOrg())
-      .command(['gmpkg:userfilter:export', '--all', '--directory', dir('round-trip')])
+      .command(['gmpkg:userfilter:export', '--directory', dir('round-trip')])
       .org(UserFilterImport, empty)
       .command(['gmpkg:userfilter:import', '--directory', dir('round-trip')])
       .it('creates the User Filters, with their owner, and warns about grids not in the org', (ctx) => {
